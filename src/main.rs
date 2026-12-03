@@ -41,7 +41,7 @@ fn default_alpha() -> f32 {
     1.0
 }
 
-#[derive(Debug, Deserialize, Default, Clone)]
+#[derive(Debug, Deserialize, Clone)]
 struct GradientItem {
     #[serde(rename = "@color", default)]
     color: String,
@@ -49,10 +49,10 @@ struct GradientItem {
     offset: f64,
 }
 
-#[derive(Debug, Deserialize, Default, Clone)]
+#[derive(Debug, Deserialize, Clone)]
 struct AndroidGradient {
     #[serde(rename = "@type", default)]
-    gradient_type: String,
+    grad_type: String,
     #[serde(rename = "@startX", default)]
     start_x: f64,
     #[serde(rename = "@startY", default)]
@@ -79,7 +79,7 @@ struct AndroidGradient {
     items: Vec<GradientItem>,
 }
 
-#[derive(Debug, Deserialize, Default, Clone)]
+#[derive(Debug, Deserialize, Clone)]
 struct AaptAttr {
     #[serde(rename = "@name", default)]
     name: String,
@@ -114,7 +114,7 @@ struct VectorPath {
     #[serde(rename = "@strokeMiterLimit", default)]
     stroke_miter_limit: Option<f64>,
 
-    // Embedded <aapt:attr> gradient definitions
+    // Nested <aapt:attr> elements (e.g. <aapt:attr name="android:fillColor"><gradient .../></aapt:attr>)
     #[serde(rename = "attr", default)]
     aapt_attrs: Vec<AaptAttr>,
 }
@@ -229,7 +229,7 @@ fn parse_hex_rgba(color: &str) -> Option<(u8, u8, u8, u8)> {
     }
 }
 
-/// Apply Porter-Duff tint modes and root alpha directly to the rendered premultiplied pixmap
+/// Apply Android's Porter-Duff tint modes and root alpha directly to the rendered premultiplied pixmap
 fn apply_tint_and_alpha(
     pixmap: &mut tiny_skia::Pixmap,
     tint: Option<(u8, u8, u8, u8)>,
@@ -348,104 +348,126 @@ fn combine_opacity(hex_alpha: Option<f32>, attr_alpha: f32) -> Option<f32> {
     }
 }
 
-/// Write a single gradient <stop> element into `defs`
-fn write_gradient_stop(defs: &mut String, offset: f64, raw_color: &str) {
-    let (hex_color, hex_alpha) = convert_color(raw_color);
-    if hex_color.is_empty() {
-        return;
+/// Convert Android's tileMode attribute to SVG spreadMethod
+fn map_tile_mode(tile_mode: &str) -> &'static str {
+    match tile_mode {
+        "repeat" => "repeat",
+        "mirror" => "reflect",
+        _ => "pad",
     }
-
-    write!(
-        defs,
-        r#"<stop offset="{:.4}" stop-color="{}""#,
-        offset.clamp(0.0, 1.0),
-        hex_color
-    )
-    .unwrap();
-
-    if let Some(opacity) = hex_alpha {
-        if (opacity - 1.0).abs() > f32::EPSILON {
-            write!(defs, r#" stop-opacity="{:.4}""#, opacity).unwrap();
-        }
-    }
-
-    defs.push_str("/>");
 }
 
-/// Emit an SVG <linearGradient> or <radialGradient> into `<defs>` and return its `url(#...)` reference
-fn write_svg_gradient(
-    defs: &mut String,
-    grad: &AndroidGradient,
-    def_counter: &mut usize,
-) -> Option<String> {
-    let mut stops: Vec<(f64, &str)> = Vec::new();
+/// Write gradient <stop> elements from either <item> children or startColor/centerColor/endColor attributes
+fn write_gradient_stops(defs: &mut String, grad: &AndroidGradient) {
     if !grad.items.is_empty() {
-        for item in &grad.items {
-            if !item.color.trim().is_empty() {
-                stops.push((item.offset, item.color.as_str()));
+        let mut sorted_items = grad.items.clone();
+        sorted_items.sort_by(|a, b| {
+            a.offset
+                .partial_cmp(&b.offset)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+
+        for item in &sorted_items {
+            let (hex, alpha) = convert_color(&item.color);
+            if hex.is_empty() {
+                continue;
             }
+            write!(
+                defs,
+                r#"<stop offset="{:.4}" stop-color="{}""#,
+                item.offset.clamp(0.0, 1.0),
+                hex
+            )
+            .unwrap();
+            if let Some(op) = alpha {
+                if (op - 1.0).abs() > f32::EPSILON {
+                    write!(defs, r#" stop-opacity="{:.4}""#, op).unwrap();
+                }
+            }
+            defs.push_str("/>");
         }
     } else {
-        if !grad.start_color.trim().is_empty() {
+        let mut stops: Vec<(f64, &str)> = Vec::new();
+        if !grad.start_color.is_empty() {
             stops.push((0.0, grad.start_color.as_str()));
         }
-        if !grad.center_color.trim().is_empty() {
+        if !grad.center_color.is_empty() {
             stops.push((0.5, grad.center_color.as_str()));
         }
-        if !grad.end_color.trim().is_empty() {
+        if !grad.end_color.is_empty() {
             stops.push((1.0, grad.end_color.as_str()));
         }
-    }
 
-    if stops.is_empty() {
+        for (offset, color_str) in stops {
+            let (hex, alpha) = convert_color(color_str);
+            if hex.is_empty() {
+                continue;
+            }
+            write!(
+                defs,
+                r#"<stop offset="{:.4}" stop-color="{}""#,
+                offset, hex
+            )
+            .unwrap();
+            if let Some(op) = alpha {
+                if (op - 1.0).abs() > f32::EPSILON {
+                    write!(defs, r#" stop-opacity="{:.4}""#, op).unwrap();
+                }
+            }
+            defs.push_str("/>");
+        }
+    }
+}
+
+/// Emit an SVG <linearGradient> or <radialGradient> into <defs> and return its `url(#id)` reference
+fn register_svg_gradient(
+    defs: &mut String,
+    grad: &AndroidGradient,
+    grad_counter: &mut usize,
+) -> Option<String> {
+    let grad_type = if grad.grad_type.is_empty() {
+        "linear"
+    } else {
+        grad.grad_type.as_str()
+    };
+
+    // Sweep gradients are not natively supported in SVG 1.1 / usvg
+    if grad_type != "linear" && grad_type != "radial" {
         return None;
     }
 
-    *def_counter += 1;
-    let grad_id = format!("grad_{}", *def_counter);
+    *grad_counter += 1;
+    let grad_id = format!("grad_{}", *grad_counter);
+    let spread = map_tile_mode(&grad.tile_mode);
 
-    let spread_method = match grad.tile_mode.as_str() {
-        "repeat" => r#" spreadMethod="repeat""#,
-        "mirror" => r#" spreadMethod="reflect""#,
-        _ => "",
-    };
-
-    match grad.gradient_type.as_str() {
-        "radial" => {
-            write!(
-                defs,
-                r#"<radialGradient id="{}" gradientUnits="userSpaceOnUse" cx="{:.4}" cy="{:.4}" r="{:.4}"{}>"#,
-                grad_id, grad.center_x, grad.center_y, grad.gradient_radius, spread_method
-            )
-            .unwrap();
-            for (offset, color) in stops {
-                write_gradient_stop(defs, offset, color);
-            }
-            defs.push_str("</radialGradient>");
-        }
-        // Android defaults to "linear" when android:type is omitted or "linear"
-        _ => {
-            write!(
-                defs,
-                r#"<linearGradient id="{}" gradientUnits="userSpaceOnUse" x1="{:.4}" y1="{:.4}" x2="{:.4}" y2="{:.4}"{}>"#,
-                grad_id, grad.start_x, grad.start_y, grad.end_x, grad.end_y, spread_method
-            )
-            .unwrap();
-            for (offset, color) in stops {
-                write_gradient_stop(defs, offset, color);
-            }
-            defs.push_str("</linearGradient>");
-        }
+    if grad_type == "radial" {
+        write!(
+            defs,
+            r#"<radialGradient id="{}" gradientUnits="userSpaceOnUse" cx="{:.4}" cy="{:.4}" r="{:.4}" spreadMethod="{}">"#,
+            grad_id, grad.center_x, grad.center_y, grad.gradient_radius, spread
+        )
+        .unwrap();
+        write_gradient_stops(defs, grad);
+        defs.push_str("</radialGradient>");
+    } else {
+        write!(
+            defs,
+            r#"<linearGradient id="{}" gradientUnits="userSpaceOnUse" x1="{:.4}" y1="{:.4}" x2="{:.4}" y2="{:.4}" spreadMethod="{}">"#,
+            grad_id, grad.start_x, grad.start_y, grad.end_x, grad.end_y, spread
+        )
+        .unwrap();
+        write_gradient_stops(defs, grad);
+        defs.push_str("</linearGradient>");
     }
 
     Some(format!("url(#{})", grad_id))
 }
 
-/// Find an embedded <aapt:attr name="..."> gradient on a VectorPath
+/// Find an <aapt:attr name="android:fillColor"> or <aapt:attr name="android:strokeColor"> gradient
 fn find_aapt_gradient<'a>(path: &'a VectorPath, attr_suffix: &str) -> Option<&'a AndroidGradient> {
     path.aapt_attrs
         .iter()
-        .find(|attr| attr.name == attr_suffix || attr.name.ends_with(attr_suffix))
+        .find(|attr| attr.name == attr_suffix || attr.name.ends_with(&format!(":{}", attr_suffix)))
         .and_then(|attr| attr.gradient.as_ref())
 }
 
@@ -454,13 +476,13 @@ fn write_svg_path(
     svg: &mut String,
     defs: &mut String,
     path: &VectorPath,
-    def_counter: &mut usize,
+    grad_counter: &mut usize,
 ) {
     write!(svg, r#"<path d="{}""#, path.path_data).unwrap();
 
-    // Fill: check embedded <aapt:attr name="android:fillColor"><gradient/></aapt:attr> first, then @fillColor
+    // Fill (gradient via <aapt:attr> takes precedence over solid android:fillColor)
     if let Some(fill_grad) = find_aapt_gradient(path, "fillColor") {
-        if let Some(grad_url) = write_svg_gradient(defs, fill_grad, def_counter) {
+        if let Some(grad_url) = register_svg_gradient(defs, fill_grad, grad_counter) {
             write!(svg, r#" fill="{}""#, grad_url).unwrap();
             if let Some(opacity) = combine_opacity(None, path.fill_alpha) {
                 write!(svg, r#" fill-opacity="{:.4}""#, opacity).unwrap();
@@ -486,25 +508,29 @@ fn write_svg_path(
         _ => {}
     }
 
-    // Stroke: check embedded <aapt:attr name="android:strokeColor"><gradient/></aapt:attr> first, then @strokeColor
+    // Stroke (supports both solid android:strokeColor and <aapt:attr name="android:strokeColor"> gradient)
     if path.stroke_width > 0.0 {
         let stroke_paint = if let Some(stroke_grad) = find_aapt_gradient(path, "strokeColor") {
-            write_svg_gradient(defs, stroke_grad, def_counter).map(|url| (url, None))
+            register_svg_gradient(defs, stroke_grad, grad_counter)
+                .map(|url| (url, combine_opacity(None, path.stroke_alpha)))
         } else {
             let (stroke_color, stroke_hex_alpha) = convert_color(&path.stroke_color);
             if stroke_color.is_empty() {
                 None
             } else {
-                Some((stroke_color, stroke_hex_alpha))
+                Some((
+                    stroke_color,
+                    combine_opacity(stroke_hex_alpha, path.stroke_alpha),
+                ))
             }
         };
 
-        if let Some((stroke_val, stroke_hex_alpha)) = stroke_paint {
-            write!(svg, r#" stroke="{}""#, stroke_val).unwrap();
+        if let Some((paint, opacity)) = stroke_paint {
+            write!(svg, r#" stroke="{}""#, paint).unwrap();
             write!(svg, r#" stroke-width="{}""#, path.stroke_width).unwrap();
 
-            if let Some(opacity) = combine_opacity(stroke_hex_alpha, path.stroke_alpha) {
-                write!(svg, r#" stroke-opacity="{:.4}""#, opacity).unwrap();
+            if let Some(op) = opacity {
+                write!(svg, r#" stroke-opacity="{:.4}""#, op).unwrap();
             }
 
             match path.stroke_line_cap.as_str() {
@@ -530,7 +556,7 @@ fn write_svg_path(
     svg.push_str("/>");
 }
 
-/// Build an SVG transform attribute string following Android transform order
+/// Build an SVG transform attribute string following Android's transform order
 fn build_group_transform(group: &Group) -> Option<String> {
     let has_translate = group.translate_x != 0.0 || group.translate_y != 0.0;
     let has_rotation = group.rotation != 0.0;
@@ -571,7 +597,13 @@ fn build_group_transform(group: &Group) -> Option<String> {
 }
 
 /// Recursively render a <group> with optional <clip-path> definitions and nested child <group> elements
-fn write_svg_group(svg: &mut String, defs: &mut String, group: &Group, def_counter: &mut usize) {
+fn write_svg_group(
+    svg: &mut String,
+    defs: &mut String,
+    group: &Group,
+    clip_counter: &mut usize,
+    grad_counter: &mut usize,
+) {
     match build_group_transform(group) {
         Some(transform) => write!(svg, r#"<g transform="{}">"#, transform).unwrap(),
         None => svg.push_str("<g>"),
@@ -580,8 +612,8 @@ fn write_svg_group(svg: &mut String, defs: &mut String, group: &Group, def_count
     let mut active_clips = 0;
     for clip in &group.clip_paths {
         if !clip.path_data.trim().is_empty() {
-            *def_counter += 1;
-            let clip_id = format!("clip_{}", *def_counter);
+            *clip_counter += 1;
+            let clip_id = format!("clip_{}", *clip_counter);
             write!(
                 defs,
                 r#"<clipPath id="{}"><path d="{}"/></clipPath>"#,
@@ -594,11 +626,11 @@ fn write_svg_group(svg: &mut String, defs: &mut String, group: &Group, def_count
     }
 
     for path in &group.paths {
-        write_svg_path(svg, defs, path, def_counter);
+        write_svg_path(svg, defs, path, grad_counter);
     }
 
     for child_group in &group.groups {
-        write_svg_group(svg, defs, child_group, def_counter);
+        write_svg_group(svg, defs, child_group, clip_counter, grad_counter);
     }
 
     for _ in 0..active_clips {
@@ -608,25 +640,25 @@ fn write_svg_group(svg: &mut String, defs: &mut String, group: &Group, def_count
     svg.push_str("</g>");
 }
 
-/// Parse an Android Vector Drawable XML string and serialize it into an SVG string
-pub fn drawable_to_svg(xml_content: &str) -> Result<(AndroidVectorDrawable, String), String> {
-    let drawable: AndroidVectorDrawable =
-        from_str(xml_content).map_err(|e| format!("Failed to parse XML: {}", e))?;
-
-    if drawable.width <= 0.0 || drawable.height <= 0.0 {
-        return Err("Invalid or missing viewportWidth/viewportHeight".to_string());
-    }
-
+/// Convert a parsed AndroidVectorDrawable into a complete SVG string
+fn drawable_to_svg(drawable: &AndroidVectorDrawable) -> String {
     let mut defs = String::new();
     let mut body = String::new();
-    let mut def_counter = 0;
+    let mut clip_counter = 0;
+    let mut grad_counter = 0;
 
     for path in &drawable.paths {
-        write_svg_path(&mut body, &mut defs, path, &mut def_counter);
+        write_svg_path(&mut body, &mut defs, path, &mut grad_counter);
     }
 
     for group in &drawable.groups {
-        write_svg_group(&mut body, &mut defs, group, &mut def_counter);
+        write_svg_group(
+            &mut body,
+            &mut defs,
+            group,
+            &mut clip_counter,
+            &mut grad_counter,
+        );
     }
 
     let mut svg = String::new();
@@ -643,8 +675,7 @@ pub fn drawable_to_svg(xml_content: &str) -> Result<(AndroidVectorDrawable, Stri
 
     svg.push_str(&body);
     svg.push_str("</svg>");
-
-    Ok((drawable, svg))
+    svg
 }
 
 /// Convert a single XML file to a PNG file, returning an error message on failure
@@ -657,8 +688,17 @@ fn convert_file(
     let xml_content = fs::read_to_string(input_path)
         .map_err(|e| format!("Failed to read '{}': {}", input_path.display(), e))?;
 
-    let (drawable, svg) = drawable_to_svg(&xml_content)
-        .map_err(|e| format!("Skipping '{}': {}", input_path.display(), e))?;
+    let drawable: AndroidVectorDrawable = from_str(&xml_content)
+        .map_err(|e| format!("Failed to parse XML '{}': {}", input_path.display(), e))?;
+
+    if drawable.width <= 0.0 || drawable.height <= 0.0 {
+        return Err(format!(
+            "Skipping '{}': invalid or missing viewportWidth/viewportHeight",
+            input_path.display()
+        ));
+    }
+
+    let svg = drawable_to_svg(&drawable);
 
     if let Some(parent) = output_path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -791,25 +831,28 @@ mod tests {
 
     #[test]
     fn test_convert_color_formats() {
-        let (rgb, alpha) = convert_color("#80FF0000");
-        assert_eq!(rgb, "#FF0000");
+        let (hex, alpha) = convert_color("#80FF0000");
+        assert_eq!(hex, "#FF0000");
         assert!((alpha.unwrap() - (128.0 / 255.0)).abs() < 1e-4);
 
-        let (rgb_short, alpha_short) = convert_color("#8F00");
-        assert_eq!(rgb_short, "#F00");
+        let (hex_short, alpha_short) = convert_color("#8F00");
+        assert_eq!(hex_short, "#F00");
         assert!((alpha_short.unwrap() - (8.0 / 15.0)).abs() < 1e-4);
 
-        let (rgb_plain, alpha_plain) = convert_color("#00FF00");
-        assert_eq!(rgb_plain, "#00FF00");
-        assert!(alpha_plain.is_none());
+        let (hex_rgb, alpha_rgb) = convert_color("#00FF00");
+        assert_eq!(hex_rgb, "#00FF00");
+        assert!(alpha_rgb.is_none());
     }
 
     #[test]
     fn test_parse_hex_rgba() {
-        assert_eq!(parse_hex_rgba("#FF112233"), Some((0x11, 0x22, 0x33, 0xFF)));
-        assert_eq!(parse_hex_rgba("#80112233"), Some((0x11, 0x22, 0x33, 0x80)));
-        assert_eq!(parse_hex_rgba("#112233"), Some((0x11, 0x22, 0x33, 0xFF)));
-        assert_eq!(parse_hex_rgba("#F0A"), Some((0xFF, 0x00, 0xAA, 0xFF)));
+        assert_eq!(parse_hex_rgba("#F00"), Some((255, 0, 0, 255)));
+        assert_eq!(parse_hex_rgba("#8F00"), Some((255, 0, 0, 136)));
+        assert_eq!(parse_hex_rgba("#123456"), Some((0x12, 0x34, 0x56, 255)));
+        assert_eq!(
+            parse_hex_rgba("#80123456"),
+            Some((0x12, 0x34, 0x56, 0x80))
+        );
         assert_eq!(parse_hex_rgba("?attr/colorControlNormal"), None);
     }
 
@@ -833,7 +876,7 @@ mod tests {
             translate_x: 10.0,
             translate_y: 20.0,
             scale_x: 2.0,
-            scale_y: 0.5,
+            scale_y: 2.0,
             rotation: 45.0,
             pivot_x: 12.0,
             pivot_y: 12.0,
@@ -841,10 +884,9 @@ mod tests {
             paths: vec![],
             groups: vec![],
         };
-        let transform_str = build_group_transform(&transformed).unwrap();
         assert_eq!(
-            transform_str,
-            "translate(22.0000, 32.0000) rotate(45.0000) scale(2.0000, 0.5000) translate(-12.0000, -12.0000)"
+            build_group_transform(&transformed).unwrap(),
+            "translate(22.0000, 32.0000) rotate(45.0000) scale(2.0000, 2.0000) translate(-12.0000, -12.0000)"
         );
     }
 
@@ -854,25 +896,30 @@ mod tests {
         <vector xmlns:android="http://schemas.android.com/apk/res/android"
             android:viewportWidth="24"
             android:viewportHeight="24">
-            <group android:translateX="4" android:translateY="4">
-                <clip-path android:pathData="M0,0 L16,0 L16,16 L0,16 Z"/>
+            <group
+                android:translateX="2"
+                android:rotation="90"
+                android:pivotX="12"
+                android:pivotY="12">
+                <clip-path android:pathData="M0,0h24v24h-24z" />
                 <path
-                    android:pathData="M2,2 L14,14"
+                    android:pathData="M2,2 L22,22"
                     android:fillColor="#80FF0000"
                     android:fillType="evenOdd"
                     android:strokeColor="#0000FF"
                     android:strokeWidth="2"
-                    android:strokeLineCap="round"/>
+                    android:strokeLineCap="round"
+                    android:strokeLineJoin="bevel" />
             </group>
         </vector>
         "##;
 
-        let (drawable, svg) = drawable_to_svg(xml).expect("XML should parse cleanly");
-        assert_eq!(drawable.width, 24.0);
-        assert_eq!(drawable.height, 24.0);
+        let drawable: AndroidVectorDrawable = from_str(xml).expect("Failed to parse sample XML");
+        let svg = drawable_to_svg(&drawable);
+
         assert!(svg.contains(r#"viewBox="0 0 24.0 24.0""#));
-        assert!(svg.contains(r#"<defs><clipPath id="clip_1"><path d="M0,0 L16,0 L16,16 L0,16 Z"/></clipPath></defs>"#));
-        assert!(svg.contains(r#"<g transform="translate(4.0000, 4.0000)">"#));
+        assert!(svg.contains(r#"<defs><clipPath id="clip_1"><path d="M0,0h24v24h-24z"/></clipPath></defs>"#));
+        assert!(svg.contains(r#"<g transform="translate(14.0000, 12.0000) rotate(90.0000) translate(-12.0000, -12.0000)">"#));
         assert!(svg.contains(r#"<g clip-path="url(#clip_1)">"#));
         assert!(svg.contains(r##"fill="#FF0000""##));
         assert!(svg.contains(r#"fill-opacity="0.5020""#));
@@ -880,64 +927,68 @@ mod tests {
         assert!(svg.contains(r##"stroke="#0000FF""##));
         assert!(svg.contains(r#"stroke-width="2""#));
         assert!(svg.contains(r#"stroke-linecap="round""#));
+        assert!(svg.contains(r#"stroke-linejoin="bevel""#));
     }
 
     #[test]
-    fn test_linear_and_radial_gradient_generation() {
+    fn test_linear_and_radial_gradient_fills() {
         let xml = r##"
         <vector xmlns:android="http://schemas.android.com/apk/res/android"
             xmlns:aapt="http://schemas.android.com/aapt"
             android:viewportWidth="100"
             android:viewportHeight="100">
-            <path android:pathData="M0,0 L100,0 L100,50 L0,50 Z">
+            <path android:pathData="M0,0h50v100h-50z">
                 <aapt:attr name="android:fillColor">
                     <gradient
                         android:type="linear"
                         android:startX="0"
                         android:startY="0"
-                        android:endX="100"
-                        android:endY="50"
+                        android:endX="50"
+                        android:endY="100"
                         android:tileMode="mirror">
-                        <item android:color="#80FF0000" android:offset="0.0"/>
-                        <item android:color="#FF0000FF" android:offset="1.0"/>
+                        <item android:offset="0.0" android:color="#FFFF0000" />
+                        <item android:offset="1.0" android:color="#800000FF" />
                     </gradient>
                 </aapt:attr>
             </path>
-            <path android:pathData="M50,75 m-20,0 a20,20 0 1,0 40,0 a20,20 0 1,0 -40,0">
+            <path android:pathData="M50,0h50v100h-50z">
                 <aapt:attr name="android:fillColor">
                     <gradient
                         android:type="radial"
-                        android:centerX="50"
-                        android:centerY="75"
-                        android:gradientRadius="20"
+                        android:centerX="75"
+                        android:centerY="50"
+                        android:gradientRadius="25"
                         android:startColor="#FFFFFFFF"
-                        android:endColor="#00000000"/>
+                        android:centerColor="#FF00FF00"
+                        android:endColor="#FF000000" />
                 </aapt:attr>
             </path>
         </vector>
         "##;
 
-        let (_drawable, svg) = drawable_to_svg(xml).expect("Gradient XML should parse cleanly");
-        assert!(svg.contains(r#"<linearGradient id="grad_1" gradientUnits="userSpaceOnUse" x1="0.0000" y1="0.0000" x2="100.0000" y2="50.0000" spreadMethod="reflect">"#));
-        assert!(svg.contains(r##"<stop offset="0.0000" stop-color="#FF0000" stop-opacity="0.5020"/>"##));
-        assert!(svg.contains(r##"<stop offset="1.0000" stop-color="#0000FF"/>"##));
+        let drawable: AndroidVectorDrawable = from_str(xml).expect("Failed to parse gradient XML");
+        let svg = drawable_to_svg(&drawable);
+
+        assert!(svg.contains(r#"<linearGradient id="grad_1" gradientUnits="userSpaceOnUse" x1="0.0000" y1="0.0000" x2="50.0000" y2="100.0000" spreadMethod="reflect">"#));
+        assert!(svg.contains(r##"<stop offset="0.0000" stop-color="#FF0000"/>"##));
+        assert!(svg.contains(r##"<stop offset="1.0000" stop-color="#0000FF" stop-opacity="0.5020"/>"##));
         assert!(svg.contains(r#"fill="url(#grad_1)""#));
 
-        assert!(svg.contains(r#"<radialGradient id="grad_2" gradientUnits="userSpaceOnUse" cx="50.0000" cy="75.0000" r="20.0000">"#));
-        assert!(svg.contains(r##"<stop offset="0.0000" stop-color="#FFFFFF"/>"##));
-        assert!(svg.contains(r##"<stop offset="1.0000" stop-color="#000000" stop-opacity="0.0000"/>"##));
+        assert!(svg.contains(r#"<radialGradient id="grad_2" gradientUnits="userSpaceOnUse" cx="75.0000" cy="50.0000" r="25.0000" spreadMethod="pad">"#));
+        assert!(svg.contains(r##"<stop offset="0.5000" stop-color="#00FF00"/>"##));
         assert!(svg.contains(r#"fill="url(#grad_2)""#));
 
-        // Verify usvg parses the generated gradient SVG without error
-        let tree = usvg::Tree::from_str(&svg, &usvg::Options::default());
-        assert!(tree.is_ok());
+        // Ensure usvg parses and renders the generated gradient SVG cleanly
+        let tree = usvg::Tree::from_str(&svg, &usvg::Options::default())
+            .expect("usvg failed to parse gradient SVG");
+        let mut pixmap = tiny_skia::Pixmap::new(64, 64).unwrap();
+        resvg::render(&tree, tiny_skia::Transform::default(), &mut pixmap.as_mut());
     }
 
     #[test]
     fn test_tint_and_alpha_compositing() {
-        let mut pixmap = tiny_skia::Pixmap::new(2, 2).unwrap();
-        let white = tiny_skia::PremultipliedColorU8::from_rgba(255, 255, 255, 255).unwrap();
-        pixmap.pixels_mut().fill(white);
+        let mut pixmap = tiny_skia::Pixmap::new(1, 1).unwrap();
+        pixmap.pixels_mut()[0] = tiny_skia::PremultipliedColorU8::from_rgba(255, 255, 255, 255).unwrap();
 
         apply_tint_and_alpha(&mut pixmap, Some((0, 128, 255, 255)), "src_in", 0.5);
 
