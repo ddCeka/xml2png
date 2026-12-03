@@ -18,6 +18,10 @@ struct Args {
     #[arg(long = "output")]
     output_flag: Option<PathBuf>,
 
+    /// Output width and height in pixels
+    #[arg(short, long, default_value_t = 512, value_parser = clap::value_parser!(u32).range(1..))]
+    size: u32,
+
     /// Positional arguments: [INPUT] [OUTPUT]
     #[arg(value_name = "ARGS")]
     positional: Vec<PathBuf>,
@@ -129,21 +133,19 @@ fn main() {
 
     svg.push_str("</svg>");
 
-    // Render directly from memory to PNG
-    svg_str_to_png(&svg, &output_path);
+    // Render directly from memory to PNG at the requested resolution
+    svg_str_to_png(&svg, &output_path, args.size);
 }
 
-fn svg_str_to_png(svg_str: &str, out_file: &Path) {
-    let (w, h) = (512, 512);
-
+fn svg_str_to_png(svg_str: &str, out_file: &Path, size: u32) {
     let options = usvg::Options::default();
     let tree = usvg::Tree::from_str(svg_str, &options).expect("Failed to parse SVG");
 
-    let mut pixmap = tiny_skia::Pixmap::new(w, h).expect("Failed to create pixel buffer");
+    let mut pixmap = tiny_skia::Pixmap::new(size, size).expect("Failed to create pixel buffer");
 
-    // Scale the SVG viewBox to fit the 512x512 target canvas
-    let sx = w as f32 / tree.size().width();
-    let sy = h as f32 / tree.size().height();
+    // Scale the SVG viewBox to fit the target canvas
+    let sx = size as f32 / tree.size().width();
+    let sy = size as f32 / tree.size().height();
     let transform = tiny_skia::Transform::from_scale(sx, sy);
 
     resvg::render(&tree, transform, &mut pixmap.as_mut());
