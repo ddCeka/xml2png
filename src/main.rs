@@ -65,7 +65,6 @@ fn convert_color(android_color: &str) -> String {
 fn main() {
     let args = Args::parse();
 
-    // Match Go's fallback behavior: check flags first, then positional args
     let input_file = args
         .input_flag
         .or_else(|| args.positional.first().cloned());
@@ -95,7 +94,7 @@ fn main() {
     let drawable: AndroidVectorDrawable =
         from_str(&xml_content).expect("Failed to parse Android Vector XML");
 
-    // Create SVG string
+    // Build SVG string in memory
     let mut svg = String::new();
     write!(
         &mut svg,
@@ -130,20 +129,15 @@ fn main() {
 
     svg.push_str("</svg>");
 
-    // Save intermediate SVG
-    let svg_filename = output_path.with_extension("svg");
-    fs::write(&svg_filename, &svg).expect("Failed to write intermediate SVG file");
-
-    // Render SVG to PNG
-    svg2png(&svg_filename, &output_path);
+    // Render directly from memory to PNG
+    svg_str_to_png(&svg, &output_path);
 }
 
-fn svg2png(svg_file: &Path, out_file: &Path) {
+fn svg_str_to_png(svg_str: &str, out_file: &Path) {
     let (w, h) = (512, 512);
 
-    let svg_data = fs::read(svg_file).expect("Failed to read SVG file");
     let options = usvg::Options::default();
-    let tree = usvg::Tree::from_data(&svg_data, &options).expect("Failed to parse SVG");
+    let tree = usvg::Tree::from_str(svg_str, &options).expect("Failed to parse SVG");
 
     let mut pixmap = tiny_skia::Pixmap::new(w, h).expect("Failed to create pixel buffer");
 
