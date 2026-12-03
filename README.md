@@ -1,18 +1,20 @@
 # xml2png
 
-A fast, pure-Rust CLI tool to convert Android Vector Drawable XML files (`.xml`) into high-resolution PNG images (`.png`).
+[![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
+
+A fast, zero-dependency-at-runtime command-line tool written in Rust that converts Android Vector Drawable `.xml` files (or entire directories of drawables) directly into `.png` images in memory.
 
 ## Features
 
-- **In-Memory SVG Rasterization:** Converts Android `<vector>` drawables directly to PNG in memory via `resvg` and `tiny-skia` with zero temporary SVG files on disk.
-- **Automatic `@color/...` Resource Resolution:** Automatically discovers the parent `res/values/` folder to resolve `@color/` tokens (including chained color aliases), with `--res` support for multi-module Android projects (such as Mihon) and `--night` support for `res/values-night/` dark-mode palettes.
-- **Custom Output Resolutions:** Configurable square output dimensions via `-s` / `--size` (defaults to `512x512`).
-- **Linear & Radial Gradients:** Supports `<aapt:attr name="android:fillColor">` and `<aapt:attr name="android:strokeColor">` `<gradient>` definitions, multi-stop `<item>` tags, shorthand `startColor`/`centerColor`/`endColor` attributes, and `tileMode` (`clamp`, `repeat`, `mirror`).
-- **Full Color & Alpha Support:** Translates Android `#AARRGGBB` and `#ARGB` hex values into SVG `fill-opacity` / `stroke-opacity`, multiplied with `android:fillAlpha` and `android:strokeAlpha`.
-- **Winding Rules & Strokes:** Maps `android:fillType` (`evenOdd` / `nonZero`) and complete stroke styling (`strokeColor`, `strokeWidth`, `strokeAlpha`, `strokeLineCap`, `strokeLineJoin`, `strokeMiterLimit`).
-- **Nested `<group>` Transforms & `<clip-path>`:** Recursively preserves group hierarchies, pivot-based transformations (`translateX/Y`, `scaleX/Y`, `rotation`, `pivotX/Y`), and `<clip-path>` masks.
-- **Root `<vector>` Tinting & Opacity:** Applies Android Porter-Duff `android:tintMode` (`src_in`, `src_atop`, `multiply`, `screen`, `add`) and `android:alpha`, plus an optional CLI `--tint` override.
-- **Parallel Batch Conversion:** Converts entire directories (and nested subdirectories with `--recursive`) in parallel across all CPU cores using `rayon`.
+- **In-Memory SVG Rasterization**: Parses Android Vector XML and renders directly via `usvg` and `resvg` without writing intermediate `.svg` files to disk.
+- **Custom Output Resolution**: Configure square output pixel dimensions with `--size` / `-s` (defaults to `512x512`).
+- **Full Color & Alpha Support**: Converts `#AARRGGBB` and `#ARGB` hex colors into SVG `fill-opacity` / `stroke-opacity` and combines them with `android:fillAlpha` and `android:strokeAlpha`.
+- **Linear & Radial Gradients**: Supports `<aapt:attr name="android:fillColor">` and `<aapt:attr name="android:strokeColor">` with `<gradient>` definitions (`linear` and `radial`), multi-stop `<item>` tags, `startColor`/`centerColor`/`endColor` shorthand, and `tileMode` (`clamp`, `repeat`, `mirror`).
+- **Automatic Android Resource Resolution**: Auto-discovers parent `res/values/` folders from your input path, resolves chained `@color/...` aliases, supports multi-module `--res <DIR>` roots (e.g., Mihon / Material 3 projects), and overlays `values-night` palettes via `--night`.
+- **Strokes & Winding Rules**: Supports `strokeColor`, `strokeWidth`, `strokeAlpha`, `strokeLineCap`, `strokeLineJoin`, `strokeMiterLimit`, and `fillType` (`evenOdd` / `nonZero`).
+- **Nested Groups & Clip Paths**: Recursively applies Android `<group>` transforms (`translateX`, `translateY`, `scaleX`, `scaleY`, `rotation`, `pivotX`, `pivotY`) and `<clip-path>` masks in local coordinate space.
+- **Root `<vector>` Tint & Opacity**: Applies `android:tint`, `android:tintMode` (`src_in`, `src_atop`, `multiply`, `screen`, `add`), and `android:alpha`, plus an optional `--tint` CLI override.
+- **Parallel Batch Conversion**: Converts entire directories (and nested subdirectories with `--recursive`) across all CPU cores using `rayon`.
 
 ## Project Layout
 
@@ -20,112 +22,83 @@ A fast, pure-Rust CLI tool to convert Android Vector Drawable XML files (`.xml`)
 xml2png/
 ├── .github/
 │   └── workflows/
-│       └── ci.yml        # GitHub Actions CI & release workflow
+│       └── ci.yml        # GitHub Actions CI & cross-platform release workflow
 ├── Cargo.toml
+├── LICENSE               # GNU General Public License v3.0
 ├── README.md
 ├── src/
 │   └── main.rs           # CLI implementation & unit tests
 └── tests/
-    └── cli_tests.rs      # End-to-end CLI integration tests
+    └── cli_tests.rs      # End-to-end integration tests
 ```
 
-## Installation & Building
+## Installation & Build
 
-Ensure you have [Rust and Cargo](https://rustup.rs/) installed, then build the release binary:
+Ensure you have the [Rust toolchain](https://rustup.rs/) installed, then build an optimized release binary:
 
 ```bash
 cargo build --release
 ```
 
-The compiled executable will be located at `target/release/xml2png` (or `target/release/xml2png.exe` on Windows).
+The compiled executable will be located at `target/release/xml2png` (or `target\release\xml2png.exe` on Windows).
 
-## CLI Options
+## Usage
 
-```text
-Usage: xml2png [OPTIONS] [ARGS]...
-
-Arguments:
-  [ARGS]...  Positional arguments: [INPUT] [OUTPUT]
-
-Options:
-      --input <INPUT_FLAG>    Input android vector xml file or directory (flag)
-      --output <OUTPUT_FLAG>  Output png file or directory (flag)
-  -s, --size <SIZE>           Output width and height in pixels [default: 512]
-  -r, --recursive             Recursively search subdirectories when input is a directory
-  -t, --tint <TINT>           Override root tint color (e.g. "#FF0000", "#80FFFFFF", or "@color/primary")
-      --res <RES_DIRS>        Additional Android `res/` directory to load `values/colors.xml` from (can be repeated)
-      --night                 Include `values-night/colors.xml` overrides when resolving `@color/...` references
-  -h, --help                  Print help
+```bash
+xml2png [OPTIONS] [INPUT] [OUTPUT]
 ```
 
-## Usage Examples
+### Options
 
-### Single File Conversion
+| Flag / Argument | Description | Default |
+| :--- | :--- | :--- |
+| `[INPUT]` / `--input <PATH>` | Input Android Vector Drawable `.xml` file or directory | *(Required)* |
+| `[OUTPUT]` / `--output <PATH>` | Output `.png` file or destination directory | `<INPUT>.png` or in-place directory |
+| `-s, --size <PIXELS>` | Output width and height in pixels (must be `>= 1`) | `512` |
+| `-r, --recursive` | Recursively search subdirectories when `INPUT` is a directory | `false` |
+| `-t, --tint <COLOR>` | Override root tint color (e.g. `"#FF0000"`, `"#80FFFFFF"`, or `"@color/accent"`) | Uses XML `android:tint` |
+| `--res <DIR>` | Additional Android `res/` directory for `@color/...` lookup (repeatable) | Auto-detected from `INPUT` |
+| `--night` | Prefer `values-night` color resources over default `values` | `false` |
+| `-h, --help` | Print CLI help information | — |
 
-Convert `ic_launcher.xml` to `ic_launcher.png` at the default `512x512` resolution:
+### Examples
 
+**Convert a single XML file (outputs `ic_launcher.png` at 512×512):**
 ```bash
 xml2png ic_launcher.xml
 ```
 
-Specify a custom output path and `1024x1024` resolution:
-
+**Convert at 1024×1024 using explicit flags:**
 ```bash
-xml2png --input ic_launcher.xml --output ./build/icon_1024.png --size 1024
+xml2png --input ic_launcher.xml --output icon_1024.png --size 1024
 ```
 
-### Android Resource Resolution (`@color/...` & Multi-Module Projects)
-
-When converting a file inside a standard Android resource tree, `xml2png` automatically walks up to find `res/values/*.xml`:
-
-```bash
-xml2png app/src/main/res/drawable-anydpi-v26/ic_launcher.xml --size 1024
-```
-
-Resolve dark-mode colors from `res/values-night/*.xml`:
-
-```bash
-xml2png app/src/main/res/drawable/ic_splash.xml --night
-```
-
-For multi-module projects like **Mihon** where shared color tokens live in separate Gradle modules, pass one or more `--res` directories:
-
-```bash
-xml2png app/src/main/res/drawable-anydpi-v26/ic_launcher.xml \
-  --res app/src/main/res \
-  --res core/common/src/main/res \
-  --res presentation-core/src/main/res \
-  --size 1024
-```
-
-### Applying a Custom Tint Override
-
-Override `android:tint` (useful for Material icons referencing theme attributes like `?attr/colorControlNormal` or named colors):
-
+**Apply a custom tint color (useful for Material icons with `?attr/colorControlNormal`):**
 ```bash
 xml2png ic_settings.xml --tint "#FFFFFF" --size 256
 ```
 
-### Batch Directory Conversion
-
-Convert all `.xml` vector drawables inside a folder in-place:
-
+**Convert a drawable inside an Android project (auto-detects `../values/colors.xml`):**
 ```bash
-xml2png ./res/drawable
+xml2png app/src/main/res/drawable/ic_launcher.xml
 ```
 
-Recursively convert an entire `res/` directory into a separate output folder at `1024x1024`:
-
+**Convert a multi-module project drawable (e.g. Mihon) with shared resource roots and dark palette:**
 ```bash
-xml2png ./res ./png_out --recursive --size 1024
+xml2png app/src/main/res/drawable/ic_launcher.xml \
+  --res app/src/main/res \
+  --res core/common/src/main/res \
+  --night
 ```
 
-## Running Tests
-
-Run the unit and CLI integration test suite with:
-
+**Batch-convert a directory of drawables into an output folder:**
 ```bash
-cargo test
+xml2png ./res/drawable ./png_out --size 512
+```
+
+**Recursively convert an entire resource directory while preserving folder structure:**
+```bash
+xml2png ./res ./png_out --recursive
 ```
 
 ## Exit Codes
@@ -134,4 +107,16 @@ cargo test
 | :--- | :--- |
 | `0` | Success |
 | `11` | Missing input file or directory argument |
-| `22` | Input path does not exist or failed to read/parse/write |
+| `22` | Input path does not exist, unreadable file/directory, or conversion failure |
+
+## Running Tests
+
+Run the unit and integration test suite with Cargo:
+
+```bash
+cargo test
+```
+
+## License
+
+This project is licensed under the [**GNU General Public License v3.0 (GPL-3.0-only)**](LICENSE).

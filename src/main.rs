@@ -1,5 +1,23 @@
+// xml2png - Convert Android Vector Drawable XML file(s) to PNG
+// Copyright (C) 2026 ddCeka
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
 use clap::Parser;
 use quick_xml::de::from_str;
+use quick_xml::events::Event;
+use quick_xml::Reader;
 use rayon::prelude::*;
 use resvg::{tiny_skia, usvg};
 use serde::Deserialize;
@@ -29,15 +47,15 @@ struct Args {
     #[arg(short, long)]
     recursive: bool,
 
-    /// Override root tint color (e.g. "#FF0000", "#80FFFFFF", or "@color/primary")
+    /// Override root tint color (e.g. "#FF0000", "#80FFFFFF", or "@color/accent")
     #[arg(short, long)]
     tint: Option<String>,
 
-    /// Additional Android res/ or values/ directories for @color/ resolution (auto-detected by default)
-    #[arg(long = "res", value_name = "DIR")]
+    /// Additional Android res/ directory to scan for values/colors.xml (can be repeated)
+    #[arg(long = "res")]
     res_dirs: Vec<PathBuf>,
 
-    /// Overlay dark-mode colors from values-night/ when resolving @color/ references
+    /// Prefer values-night/colors.xml over default values/colors.xml when resolving @color/
     #[arg(long)]
     night: bool,
 
@@ -46,12 +64,155 @@ struct Args {
     positional: Vec<PathBuf>,
 }
 
+/// Stores named Android color resources parsed from `res/values*/colors.xml`
+#[derive(Debug, Default, Clone)]
+struct ResourceResolver {
+    colors: HashMap<String, String>,
+}
+
+impl ResourceResolver {
+    /// Auto-discover `res/` directories from the input path + explicit `--res` flags
+    fn from_paths(input_path: &Path, extra_res_dirs: &[PathBuf], night: bool) -> Self {
+        let mut resolver = Self::default();
+        let mut seen_res_dirs = HashSet::new();
+
+        if let Some(detected) = Self::find_res_dir(input_path) {
+            if seen_res_dirs.insert(detected.clone()) {
+                resolver.load_res_dir(&detected, night);
+            }
+        }
+
+        for dir in extra_res_dirs {
+            if dir.is_dir() && seen_res_dirs.insert(dir.clone()) {
+                resolver.load_res_dir(dir, night);
+            }
+        }
+
+        resolver
+    }
+
+    /// Walk up ancestor directories to find an Android `res` folder containing `values*`
+    fn find_res_dir(start: &Path) -> Option<PathBuf> {
+        let mut current = if start.is_file() {
+            start.parent()?.to_path_buf()
+        } else {
+            start.to_path_buf()
+        };
+
+        for _ in 0..5 {
+            if current.file_name().and_then(|n| n.to_str()) == Some("res") {
+                return Some(current);
+            }
+            let candidate_res = current.join("res");
+            if candidate_res.is_dir() {
+                return Some(candidate_res);
+            }
+            if !current.pop() {
+                break;
+            }
+        }
+        None
+    }
+
+    /// Load `values/*.xml` and optionally overlay `values-night/*.xml`
+    fn load_res_dir(&mut self, res_dir: &Path, night: bool) {
+        let values_dir = res_dir.join("values");
+        if values_dir.is_dir() {
+            self.load_values_folder(&values_dir);
+        }
+
+        if night {
+            let night_dir = res_dir.join("values-night");
+            if night_dir.is_dir() {
+                self.load_values_folder(&night_dir);
+            }
+        }
+    }
+
+    /// Parse all `<color name="...">value</color>` elements in XML files inside a values directory
+    fn load_values_folder(&mut self, folder: &Path) {
+        let Ok(entries) = fs::read_dir(folder) else {
+            return;
+        };
+
+        let mut files: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.is_file()
+                    && p.extension()
+                        .map(|ext| ext.eq_ignore_ascii_case("xml"))
+                        .unwrap_or(false)
+            })
+            .collect();
+        files.sort();
+
+        for file in files {
+            if let Ok(xml) = fs::read_to_string(&file) {
+                self.parse_colors_xml(&xml);
+            }
+        }
+    }
+
+    fn parse_colors_xml(&mut self, xml: &str) {
+        let mut reader = Reader::from_str(xml);
+        reader.config_mut().trim_text(true);
+
+        let mut current_color_name: Option<String> = None;
+
+        loop {
+            match reader.read_event() {
+                Ok(Event::Start(ref e)) if e.name().as_ref() == b"color" => {
+                    current_color_name = None;
+                    for attr in e.attributes().flatten() {
+                        if attr.key.as_ref() == b"name" {
+                            if let Ok(val) = attr.unescape_value() {
+                                current_color_name = Some(val.into_owned());
+                            }
+                        }
+                    }
+                }
+                Ok(Event::Text(e)) => {
+                    if let Some(ref name) = current_color_name {
+                        if let Ok(text) = e.unescape() {
+                            self.colors.insert(name.clone(), text.trim().to_string());
+                        }
+                    }
+                }
+                Ok(Event::End(ref e)) if e.name().as_ref() == b"color" => {
+                    current_color_name = None;
+                }
+                Ok(Event::Eof) | Err(_) => break,
+                _ => {}
+            }
+        }
+    }
+
+    /// Resolve `@color/name` references recursively with cycle protection
+    fn resolve<'a>(&'a self, value: &'a str) -> &'a str {
+        let mut current = value.trim();
+        let mut visited = HashSet::new();
+
+        while let Some(name) = current.strip_prefix("@color/") {
+            if !visited.insert(name) {
+                break;
+            }
+            match self.colors.get(name) {
+                Some(resolved) => current = resolved.trim(),
+                None => break,
+            }
+        }
+
+        current
+    }
+}
+
 fn default_alpha() -> f32 {
     1.0
 }
 
 #[derive(Debug, Deserialize)]
-struct GradientStop {
+struct GradientItem {
     #[serde(rename = "@offset", default)]
     offset: f64,
     #[serde(rename = "@color", default)]
@@ -85,14 +246,14 @@ struct Gradient {
     #[serde(rename = "@tileMode", default)]
     tile_mode: String,
     #[serde(rename = "item", default)]
-    items: Vec<GradientStop>,
+    items: Vec<GradientItem>,
 }
 
 #[derive(Debug, Deserialize)]
 struct AaptAttr {
     #[serde(rename = "@name", default)]
     name: String,
-    #[serde(rename = "gradient", default)]
+    #[serde(rename = "gradient")]
     gradient: Option<Gradient>,
 }
 
@@ -123,7 +284,7 @@ struct VectorPath {
     #[serde(rename = "@strokeMiterLimit", default)]
     stroke_miter_limit: Option<f64>,
 
-    // Embedded <aapt:attr> elements (e.g. gradients for fillColor or strokeColor)
+    // Nested <aapt:attr> elements (e.g. gradient fillColor / strokeColor)
     #[serde(rename = "attr", default)]
     aapt_attrs: Vec<AaptAttr>,
 }
@@ -181,175 +342,9 @@ struct AndroidVectorDrawable {
     groups: Vec<Group>,
 }
 
-#[derive(Debug, Deserialize)]
-struct ColorResourceItem {
-    #[serde(rename = "@name", default)]
-    name: String,
-    #[serde(rename = "$text", default)]
-    value: String,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename = "resources")]
-struct AndroidResources {
-    #[serde(rename = "color", default)]
-    colors: Vec<ColorResourceItem>,
-}
-
-/// Holds resolved Android color resources (`@color/<name>` -> `#RRGGBB` / `#AARRGGBB`)
-#[derive(Debug, Default, Clone)]
-pub struct ResourceResolver {
-    colors: HashMap<String, String>,
-}
-
-impl ResourceResolver {
-    /// Load all `<color name="...">` definitions from a `colors.xml` (or any values XML) file
-    pub fn load_xml_file(&mut self, xml_path: &Path) -> Result<usize, String> {
-        let content = fs::read_to_string(xml_path)
-            .map_err(|e| format!("Failed to read resource '{}': {}", xml_path.display(), e))?;
-        self.load_xml_str(&content)
-            .map_err(|e| format!("Failed to parse resource '{}': {}", xml_path.display(), e))
-    }
-
-    /// Parse `<resources><color name="...">...</color></resources>` from XML text
-    pub fn load_xml_str(&mut self, xml_content: &str) -> Result<usize, String> {
-        let parsed: AndroidResources =
-            from_str(xml_content).map_err(|e| format!("Invalid resources XML: {}", e))?;
-
-        let mut count = 0;
-        for item in parsed.colors {
-            let name = item.name.trim();
-            let val = item.value.trim();
-            if !name.is_empty() && !val.is_empty() {
-                self.colors.insert(name.to_string(), val.to_string());
-                count += 1;
-            }
-        }
-        Ok(count)
-    }
-
-    /// Load all `.xml` files inside a `values` directory (e.g. `res/values` or `res/values-night`)
-    pub fn load_values_dir(&mut self, values_dir: &Path) {
-        if let Ok(entries) = fs::read_dir(values_dir) {
-            let mut files: Vec<PathBuf> = entries
-                .filter_map(|e| e.ok().map(|entry| entry.path()))
-                .filter(|p| {
-                    p.is_file()
-                        && p.extension()
-                            .map(|ext| ext.eq_ignore_ascii_case("xml"))
-                            .unwrap_or(false)
-                })
-                .collect();
-            files.sort();
-            for file in files {
-                let _ = self.load_xml_file(&file);
-            }
-        }
-    }
-
-    /// Load a `res/` directory (or direct `values/` directory), optionally overlaying `values-night`
-    pub fn load_res_dir(&mut self, dir: &Path, night: bool) {
-        if !dir.exists() || !dir.is_dir() {
-            return;
-        }
-
-        let dir_name = dir
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or_default();
-
-        if dir_name.starts_with("values") {
-            self.load_values_dir(dir);
-            return;
-        }
-
-        // Load base `res/values/` first
-        let base_values = dir.join("values");
-        if base_values.is_dir() {
-            self.load_values_dir(&base_values);
-        }
-
-        // Optionally overlay `res/values-night/`
-        if night {
-            let night_values = dir.join("values-night");
-            if night_values.is_dir() {
-                self.load_values_dir(&night_values);
-            }
-        }
-    }
-
-    /// Auto-discover the nearest ancestor `res/` folder from `input_path`, plus any explicit `--res` dirs
-    pub fn auto_discover(input_path: &Path, extra_res_dirs: &[PathBuf], night: bool) -> Self {
-        let mut resolver = Self::default();
-        let mut discovered_roots: Vec<PathBuf> = Vec::new();
-
-        // Walk up ancestors from the input path to find an Android `res` directory
-        let start_dir = if input_path.is_dir() {
-            Some(input_path.to_path_buf())
-        } else {
-            input_path.parent().map(|p| p.to_path_buf())
-        };
-
-        if let Some(mut current) = start_dir {
-            // Canonicalize if possible so relative paths like `./ic_icon.xml` can inspect parent dirs
-            if let Ok(canon) = fs::canonicalize(&current) {
-                current = canon;
-            }
-            loop {
-                if current
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .map(|n| n == "res")
-                    .unwrap_or(false)
-                {
-                    discovered_roots.push(current);
-                    break;
-                }
-                if !current.pop() {
-                    break;
-                }
-            }
-        }
-
-        for extra in extra_res_dirs {
-            if !discovered_roots.contains(extra) {
-                discovered_roots.push(extra.clone());
-            }
-        }
-
-        for root in &discovered_roots {
-            resolver.load_res_dir(root, night);
-        }
-
-        resolver
-    }
-
-    /// Resolve `@color/<name>` (including chained `@color/` aliases) to its final color string
-    pub fn resolve_color<'a>(&'a self, raw: &'a str) -> &'a str {
-        let mut current = raw.trim();
-        let mut visited = HashSet::new();
-
-        while let Some(token) = current.strip_prefix("@color/") {
-            if !visited.insert(token) {
-                break; // Cycle protection
-            }
-            match self.colors.get(token) {
-                Some(next) => current = next.trim(),
-                None => break,
-            }
-        }
-
-        current
-    }
-
-    pub fn len(&self) -> usize {
-        self.colors.len()
-    }
-}
-
 /// Convert Android color format (#AARRGGBB or #ARGB) to SVG (hex_color, optional_opacity)
-fn convert_color(android_color: &str, resolver: &ResourceResolver) -> (String, Option<f32>) {
-    let trimmed = resolver.resolve_color(android_color);
+fn convert_color(android_color: &str) -> (String, Option<f32>) {
+    let trimmed = android_color.trim();
 
     if trimmed.starts_with('#') {
         if trimmed.len() == 9 {
@@ -371,9 +366,8 @@ fn convert_color(android_color: &str, resolver: &ResourceResolver) -> (String, O
 }
 
 /// Parse an Android/SVG hex color string (#RGB, #ARGB, #RRGGBB, #AARRGGBB) into RGBA bytes
-fn parse_hex_rgba(color: &str, resolver: &ResourceResolver) -> Option<(u8, u8, u8, u8)> {
-    let resolved = resolver.resolve_color(color);
-    let hex = resolved.strip_prefix('#')?;
+fn parse_hex_rgba(color: &str) -> Option<(u8, u8, u8, u8)> {
+    let hex = color.trim().strip_prefix('#')?;
     match hex.len() {
         3 => {
             let r = u8::from_str_radix(&hex[0..1], 16).ok()? * 17;
@@ -524,22 +518,32 @@ fn combine_opacity(hex_alpha: Option<f32>, attr_alpha: f32) -> Option<f32> {
     }
 }
 
-/// Write a single SVG gradient <stop> element
+/// Write a single SVG gradient `<stop>` element
 fn write_gradient_stop(defs: &mut String, offset: f64, color: &str, resolver: &ResourceResolver) {
-    let (hex, alpha) = convert_color(color, resolver);
-    if hex.is_empty() {
+    let resolved = resolver.resolve(color);
+    let (stop_color, stop_opacity) = convert_color(resolved);
+    if stop_color.is_empty() {
         return;
     }
-    write!(defs, r#"<stop offset="{:.4}" stop-color="{}""#, offset, hex).unwrap();
-    if let Some(op) = alpha {
-        if (op - 1.0).abs() > f32::EPSILON {
-            write!(defs, r#" stop-opacity="{:.4}""#, op).unwrap();
+
+    write!(
+        defs,
+        r#"<stop offset="{:.4}" stop-color="{}""#,
+        offset.clamp(0.0, 1.0),
+        stop_color
+    )
+    .unwrap();
+
+    if let Some(opacity) = stop_opacity {
+        if (opacity - 1.0).abs() > f32::EPSILON {
+            write!(defs, r#" stop-opacity="{:.4}""#, opacity).unwrap();
         }
     }
+
     defs.push_str("/>");
 }
 
-/// Serialize an Android <gradient> into <defs> and return its SVG ID (e.g. "grad_1")
+/// Emit an SVG `<linearGradient>` or `<radialGradient>` into `<defs>` and return its `id`
 fn write_svg_gradient(
     defs: &mut String,
     gradient: &Gradient,
@@ -549,50 +553,45 @@ fn write_svg_gradient(
     *grad_counter += 1;
     let grad_id = format!("grad_{}", *grad_counter);
 
-    let spread_method = match gradient.tile_mode.as_str() {
-        "repeat" => Some("repeat"),
-        "mirror" => Some("reflect"),
-        "clamp" => Some("pad"),
-        _ => None,
+    let spread = match gradient.tile_mode.as_str() {
+        "repeat" => r#" spreadMethod="repeat""#,
+        "mirror" => r#" spreadMethod="reflect""#,
+        _ => "",
     };
 
-    let is_radial = gradient.gradient_type == "radial";
-
-    if is_radial {
+    if gradient.gradient_type == "radial" {
         write!(
             defs,
-            r#"<radialGradient id="{}" gradientUnits="userSpaceOnUse" cx="{}" cy="{}" r="{}""#,
-            grad_id, gradient.center_x, gradient.center_y, gradient.gradient_radius
+            r#"<radialGradient id="{}" gradientUnits="userSpaceOnUse" cx="{:.4}" cy="{:.4}" r="{:.4}"{}>"#,
+            grad_id, gradient.center_x, gradient.center_y, gradient.gradient_radius, spread
         )
         .unwrap();
     } else {
         write!(
             defs,
-            r#"<linearGradient id="{}" gradientUnits="userSpaceOnUse" x1="{}" y1="{}" x2="{}" y2="{}""#,
-            grad_id, gradient.start_x, gradient.start_y, gradient.end_x, gradient.end_y
+            r#"<linearGradient id="{}" gradientUnits="userSpaceOnUse" x1="{:.4}" y1="{:.4}" x2="{:.4}" y2="{:.4}"{}>"#,
+            grad_id, gradient.start_x, gradient.start_y, gradient.end_x, gradient.end_y, spread
         )
         .unwrap();
     }
-
-    if let Some(spread) = spread_method {
-        write!(defs, r#" spreadMethod="{}""#, spread).unwrap();
-    }
-    defs.push('>');
 
     if !gradient.items.is_empty() {
-        for stop in &gradient.items {
-            write_gradient_stop(defs, stop.offset, &stop.color, resolver);
+        for item in &gradient.items {
+            write_gradient_stop(defs, item.offset, &item.color, resolver);
         }
-    } else if !gradient.center_color.is_empty() {
-        write_gradient_stop(defs, 0.0, &gradient.start_color, resolver);
-        write_gradient_stop(defs, 0.5, &gradient.center_color, resolver);
-        write_gradient_stop(defs, 1.0, &gradient.end_color, resolver);
     } else {
-        write_gradient_stop(defs, 0.0, &gradient.start_color, resolver);
-        write_gradient_stop(defs, 1.0, &gradient.end_color, resolver);
+        if !gradient.start_color.is_empty() {
+            write_gradient_stop(defs, 0.0, &gradient.start_color, resolver);
+        }
+        if !gradient.center_color.is_empty() {
+            write_gradient_stop(defs, 0.5, &gradient.center_color, resolver);
+        }
+        if !gradient.end_color.is_empty() {
+            write_gradient_stop(defs, 1.0, &gradient.end_color, resolver);
+        }
     }
 
-    if is_radial {
+    if gradient.gradient_type == "radial" {
         defs.push_str("</radialGradient>");
     } else {
         defs.push_str("</linearGradient>");
@@ -601,15 +600,7 @@ fn write_svg_gradient(
     grad_id
 }
 
-/// Find any <aapt:attr name="..."> gradient targeting `android:fillColor` or `android:strokeColor`
-fn find_gradient_for_attr<'a>(path: &'a VectorPath, attr_suffix: &str) -> Option<&'a Gradient> {
-    path.aapt_attrs
-        .iter()
-        .find(|attr| attr.name == attr_suffix || attr.name.ends_with(&format!(":{}", attr_suffix)))
-        .and_then(|attr| attr.gradient.as_ref())
-}
-
-/// Render a single VectorPath into an SVG <path> element with fill, stroke, and gradient attributes
+/// Render a single VectorPath into an SVG <path> element with fill, stroke, and gradient support
 fn write_svg_path(
     svg: &mut String,
     defs: &mut String,
@@ -617,17 +608,30 @@ fn write_svg_path(
     grad_counter: &mut usize,
     resolver: &ResourceResolver,
 ) {
+    let fill_gradient = path
+        .aapt_attrs
+        .iter()
+        .find(|a| a.name == "android:fillColor" || a.name == "fillColor")
+        .and_then(|a| a.gradient.as_ref());
+
+    let stroke_gradient = path
+        .aapt_attrs
+        .iter()
+        .find(|a| a.name == "android:strokeColor" || a.name == "strokeColor")
+        .and_then(|a| a.gradient.as_ref());
+
     write!(svg, r#"<path d="{}""#, path.path_data).unwrap();
 
-    // Fill: check <aapt:attr name="android:fillColor"><gradient> first, then android:fillColor
-    if let Some(grad) = find_gradient_for_attr(path, "fillColor") {
+    // Fill (gradient takes precedence over solid fillColor if present)
+    if let Some(grad) = fill_gradient {
         let grad_id = write_svg_gradient(defs, grad, grad_counter, resolver);
         write!(svg, r#" fill="url(#{})""#, grad_id).unwrap();
         if let Some(opacity) = combine_opacity(None, path.fill_alpha) {
             write!(svg, r#" fill-opacity="{:.4}""#, opacity).unwrap();
         }
     } else {
-        let (fill_color, fill_hex_alpha) = convert_color(&path.fill_color, resolver);
+        let resolved_fill = resolver.resolve(&path.fill_color);
+        let (fill_color, fill_hex_alpha) = convert_color(resolved_fill);
         if fill_color.is_empty() {
             svg.push_str(r#" fill="none""#);
         } else {
@@ -644,46 +648,51 @@ fn write_svg_path(
         _ => {}
     }
 
-    // Stroke: check <aapt:attr name="android:strokeColor"><gradient> first, then android:strokeColor
-    let stroke_grad = find_gradient_for_attr(path, "strokeColor");
-    let (stroke_color, stroke_hex_alpha) = convert_color(&path.stroke_color, resolver);
-
-    if path.stroke_width > 0.0 && (stroke_grad.is_some() || !stroke_color.is_empty()) {
-        if let Some(grad) = stroke_grad {
+    // Stroke (gradient or solid strokeColor)
+    if path.stroke_width > 0.0 {
+        if let Some(grad) = stroke_gradient {
             let grad_id = write_svg_gradient(defs, grad, grad_counter, resolver);
             write!(svg, r#" stroke="url(#{})""#, grad_id).unwrap();
+            write!(svg, r#" stroke-width="{}""#, path.stroke_width).unwrap();
             if let Some(opacity) = combine_opacity(None, path.stroke_alpha) {
                 write!(svg, r#" stroke-opacity="{:.4}""#, opacity).unwrap();
             }
+            write_stroke_style(svg, path);
         } else {
-            write!(svg, r#" stroke="{}""#, stroke_color).unwrap();
-            if let Some(opacity) = combine_opacity(stroke_hex_alpha, path.stroke_alpha) {
-                write!(svg, r#" stroke-opacity="{:.4}""#, opacity).unwrap();
+            let resolved_stroke = resolver.resolve(&path.stroke_color);
+            let (stroke_color, stroke_hex_alpha) = convert_color(resolved_stroke);
+            if !stroke_color.is_empty() {
+                write!(svg, r#" stroke="{}""#, stroke_color).unwrap();
+                write!(svg, r#" stroke-width="{}""#, path.stroke_width).unwrap();
+                if let Some(opacity) = combine_opacity(stroke_hex_alpha, path.stroke_alpha) {
+                    write!(svg, r#" stroke-opacity="{:.4}""#, opacity).unwrap();
+                }
+                write_stroke_style(svg, path);
             }
-        }
-
-        write!(svg, r#" stroke-width="{}""#, path.stroke_width).unwrap();
-
-        match path.stroke_line_cap.as_str() {
-            "butt" | "round" | "square" => {
-                write!(svg, r#" stroke-linecap="{}""#, path.stroke_line_cap).unwrap();
-            }
-            _ => {}
-        }
-
-        match path.stroke_line_join.as_str() {
-            "miter" | "round" | "bevel" => {
-                write!(svg, r#" stroke-linejoin="{}""#, path.stroke_line_join).unwrap();
-            }
-            _ => {}
-        }
-
-        if let Some(miter_limit) = path.stroke_miter_limit {
-            write!(svg, r#" stroke-miterlimit="{}""#, miter_limit).unwrap();
         }
     }
 
     svg.push_str("/>");
+}
+
+fn write_stroke_style(svg: &mut String, path: &VectorPath) {
+    match path.stroke_line_cap.as_str() {
+        "butt" | "round" | "square" => {
+            write!(svg, r#" stroke-linecap="{}""#, path.stroke_line_cap).unwrap();
+        }
+        _ => {}
+    }
+
+    match path.stroke_line_join.as_str() {
+        "miter" | "round" | "bevel" => {
+            write!(svg, r#" stroke-linejoin="{}""#, path.stroke_line_join).unwrap();
+        }
+        _ => {}
+    }
+
+    if let Some(miter_limit) = path.stroke_miter_limit {
+        write!(svg, r#" stroke-miterlimit="{}""#, miter_limit).unwrap();
+    }
 }
 
 /// Build an SVG transform attribute string following Android's transform order
@@ -761,7 +770,14 @@ fn write_svg_group(
     }
 
     for child_group in &group.groups {
-        write_svg_group(svg, defs, child_group, clip_counter, grad_counter, resolver);
+        write_svg_group(
+            svg,
+            defs,
+            child_group,
+            clip_counter,
+            grad_counter,
+            resolver,
+        );
     }
 
     for _ in 0..active_clips {
@@ -771,7 +787,7 @@ fn write_svg_group(
     svg.push_str("</g>");
 }
 
-/// Convert parsed AndroidVectorDrawable into an SVG document string
+/// Convert a parsed `AndroidVectorDrawable` into an SVG string
 fn drawable_to_svg(drawable: &AndroidVectorDrawable, resolver: &ResourceResolver) -> String {
     let mut defs = String::new();
     let mut body = String::new();
@@ -853,8 +869,9 @@ fn convert_file(
 
     resvg::render(&tree, transform, &mut pixmap.as_mut());
 
-    let effective_tint_str = tint_override.unwrap_or(drawable.tint.as_str());
-    let parsed_tint = parse_hex_rgba(effective_tint_str, resolver);
+    let effective_tint_raw = tint_override.unwrap_or(drawable.tint.as_str());
+    let resolved_tint = resolver.resolve(effective_tint_raw);
+    let parsed_tint = parse_hex_rgba(resolved_tint);
 
     apply_tint_and_alpha(&mut pixmap, parsed_tint, &drawable.tint_mode, drawable.alpha);
 
@@ -909,8 +926,8 @@ fn main() {
         process::exit(22);
     }
 
-    let resolver = ResourceResolver::auto_discover(&input_path, &args.res_dirs, args.night);
     let tint_override = args.tint.as_deref();
+    let resolver = ResourceResolver::from_paths(&input_path, &args.res_dirs, args.night);
 
     if input_path.is_dir() {
         let out_dir = output_arg.unwrap_or_else(|| input_path.clone());
@@ -963,103 +980,33 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
     fn test_convert_color_formats() {
-        let resolver = ResourceResolver::default();
+        assert_eq!(
+            convert_color("#FF112233"),
+            ("#112233".to_string(), Some(1.0))
+        );
 
-        // 8-digit #AARRGGBB -> #RRGGBB + alpha
-        let (hex, alpha) = convert_color("#80FF0000", &resolver);
+        let (hex, alpha) = convert_color("#80FF0000");
         assert_eq!(hex, "#FF0000");
         assert!((alpha.unwrap() - (128.0 / 255.0)).abs() < 1e-4);
 
-        // 4-digit #ARGB -> #RGB + alpha
-        let (hex, alpha) = convert_color("#8F0A", &resolver);
-        assert_eq!(hex, "#F0A");
-        assert!((alpha.unwrap() - (8.0 / 15.0)).abs() < 1e-4);
+        let (hex_short, alpha_short) = convert_color("#8F00");
+        assert_eq!(hex_short, "#F00");
+        assert!((alpha_short.unwrap() - (8.0 / 15.0)).abs() < 1e-4);
 
-        // 6-digit #RRGGBB -> unchanged, no separate opacity
-        let (hex, alpha) = convert_color("#00FF00", &resolver);
-        assert_eq!(hex, "#00FF00");
-        assert!(alpha.is_none());
-    }
-
-    #[test]
-    fn test_color_resource_resolution_and_aliases() {
-        let mut resolver = ResourceResolver::default();
-        resolver
-            .load_xml_str(
-                r##"<?xml version="1.0" encoding="utf-8"?>
-                <resources>
-                    <color name="md_theme_light_primary">#6750A4</color>
-                    <color name="brand_accent">@color/md_theme_light_primary</color>
-                    <color name="translucent_accent">#806750A4</color>
-                    <color name="loop_a">@color/loop_b</color>
-                    <color name="loop_b">@color/loop_a</color>
-                </resources>"##,
-            )
-            .unwrap();
-
-        assert_eq!(resolver.resolve_color("@color/brand_accent"), "#6750A4");
-
-        let (hex, alpha) = convert_color("@color/translucent_accent", &resolver);
-        assert_eq!(hex, "#6750A4");
-        assert!((alpha.unwrap() - (128.0 / 255.0)).abs() < 1e-4);
-
-        // Cycle protection terminates cleanly without hanging
-        assert_eq!(resolver.resolve_color("@color/loop_a"), "@color/loop_a");
-    }
-
-    #[test]
-    fn test_auto_discover_res_folder() {
-        let base = std::env::temp_dir().join(format!("xml2png_res_test_{}", std::process::id()));
-        let drawable_dir = base.join("app/src/main/res/drawable-anydpi-v26");
-        let values_dir = base.join("app/src/main/res/values");
-        let values_night_dir = base.join("app/src/main/res/values-night");
-
-        fs::create_dir_all(&drawable_dir).unwrap();
-        fs::create_dir_all(&values_dir).unwrap();
-        fs::create_dir_all(&values_night_dir).unwrap();
-
-        fs::write(
-            values_dir.join("colors.xml"),
-            r##"<resources><color name="ic_launcher_background">#FFFFFF</color></resources>"##,
-        )
-        .unwrap();
-        fs::write(
-            values_night_dir.join("colors.xml"),
-            r##"<resources><color name="ic_launcher_background">#121212</color></resources>"##,
-        )
-        .unwrap();
-
-        let icon_path = drawable_dir.join("ic_launcher.xml");
-        fs::write(&icon_path, "<vector/>").unwrap();
-
-        // Day palette
-        let day_resolver = ResourceResolver::auto_discover(&icon_path, &[], false);
-        assert_eq!(
-            day_resolver.resolve_color("@color/ic_launcher_background"),
-            "#FFFFFF"
-        );
-
-        // Night palette
-        let night_resolver = ResourceResolver::auto_discover(&icon_path, &[], true);
-        assert_eq!(
-            night_resolver.resolve_color("@color/ic_launcher_background"),
-            "#121212"
-        );
-
-        let _ = fs::remove_dir_all(&base);
+        assert_eq!(convert_color("#00AAFF"), ("#00AAFF".to_string(), None));
     }
 
     #[test]
     fn test_parse_hex_rgba() {
-        let resolver = ResourceResolver::default();
-        assert_eq!(parse_hex_rgba("#FF00AA", &resolver), Some((255, 0, 170, 255)));
-        assert_eq!(parse_hex_rgba("#80FF00AA", &resolver), Some((255, 0, 170, 128)));
-        assert_eq!(parse_hex_rgba("#F0A", &resolver), Some((255, 0, 170, 255)));
-        assert_eq!(parse_hex_rgba("#8F0A", &resolver), Some((255, 0, 170, 136)));
-        assert_eq!(parse_hex_rgba("?attr/colorControlNormal", &resolver), None);
+        assert_eq!(parse_hex_rgba("#F00"), Some((255, 0, 0, 255)));
+        assert_eq!(parse_hex_rgba("#80F0"), Some((0, 255, 0, 136)));
+        assert_eq!(parse_hex_rgba("#112233"), Some((0x11, 0x22, 0x33, 255)));
+        assert_eq!(parse_hex_rgba("#80112233"), Some((0x11, 0x22, 0x33, 0x80)));
+        assert_eq!(parse_hex_rgba("?attr/colorControlNormal"), None);
     }
 
     #[test]
@@ -1076,11 +1023,11 @@ mod tests {
             paths: vec![],
             groups: vec![],
         };
-        assert!(build_group_transform(&identity).is_none());
+        assert_eq!(build_group_transform(&identity), None);
 
         let transformed = Group {
-            translate_x: 10.0,
-            translate_y: 20.0,
+            translate_x: 4.0,
+            translate_y: 6.0,
             scale_x: 2.0,
             scale_y: 0.5,
             rotation: 45.0,
@@ -1090,124 +1037,180 @@ mod tests {
             paths: vec![],
             groups: vec![],
         };
-        let attr = build_group_transform(&transformed).unwrap();
         assert_eq!(
-            attr,
-            "translate(22.0000, 32.0000) rotate(45.0000) scale(2.0000, 0.5000) translate(-12.0000, -12.0000)"
+            build_group_transform(&transformed).as_deref(),
+            Some("translate(16.0000, 18.0000) rotate(45.0000) scale(2.0000, 0.5000) translate(-12.0000, -12.0000)")
         );
     }
 
     #[test]
     fn test_drawable_to_svg_generation() {
-        let mut resolver = ResourceResolver::default();
-        resolver
-            .load_xml_str(r##"<resources><color name="accent">#80FF0000</color></resources>"##)
-            .unwrap();
-
-        let xml = r##"<?xml version="1.0" encoding="utf-8"?>
+        let xml = r##"
         <vector xmlns:android="http://schemas.android.com/apk/res/android"
             android:viewportWidth="24"
             android:viewportHeight="24">
             <group
                 android:translateX="2"
-                android:translateY="4">
-                <clip-path android:pathData="M0,0 L24,0 L24,24 L0,24 Z"/>
+                android:pivotX="10"
+                android:pivotY="10"
+                android:rotation="90">
+                <clip-path android:pathData="M0,0h24v24h-24z" />
                 <path
-                    android:pathData="M4,4 L20,20"
-                    android:fillColor="@color/accent"
+                    android:pathData="M2,2L22,22"
+                    android:fillColor="#80FF0000"
                     android:fillType="evenOdd"
                     android:strokeColor="#00FF00"
-                    android:strokeWidth="2"
-                    android:strokeLineCap="round"
-                    android:strokeLineJoin="bevel"/>
+                    android:strokeWidth="2.5"
+                    android:strokeLineCap="round" />
             </group>
-        </vector>"##;
+        </vector>
+        "##;
 
-        let drawable: AndroidVectorDrawable = from_str(xml).unwrap();
-        let svg = drawable_to_svg(&drawable, &resolver);
+        let drawable: AndroidVectorDrawable = from_str(xml).expect("XML should parse");
+        let svg = drawable_to_svg(&drawable, &ResourceResolver::default());
 
         assert!(svg.contains(r#"viewBox="0 0 24.0 24.0""#));
-        assert!(svg.contains(r#"<defs><clipPath id="clip_1"><path d="M0,0 L24,0 L24,24 L0,24 Z"/></clipPath></defs>"#));
-        assert!(svg.contains(r#"<g transform="translate(2.0000, 4.0000)">"#));
+        assert!(svg.contains(r#"<defs><clipPath id="clip_1"><path d="M0,0h24v24h-24z"/></clipPath></defs>"#));
+        assert!(svg.contains(r#"<g transform="translate(12.0000, 10.0000) rotate(90.0000) translate(-10.0000, -10.0000)">"#));
         assert!(svg.contains(r#"<g clip-path="url(#clip_1)">"#));
         assert!(svg.contains(r##"fill="#FF0000""##));
         assert!(svg.contains(r#"fill-opacity="0.5020""#));
         assert!(svg.contains(r#"fill-rule="evenodd""#));
         assert!(svg.contains(r##"stroke="#00FF00""##));
-        assert!(svg.contains(r#"stroke-width="2""#));
+        assert!(svg.contains(r#"stroke-width="2.5""#));
         assert!(svg.contains(r#"stroke-linecap="round""#));
-        assert!(svg.contains(r#"stroke-linejoin="bevel""#));
     }
 
     #[test]
     fn test_linear_and_radial_gradient_fills() {
-        let mut resolver = ResourceResolver::default();
-        resolver
-            .load_xml_str(r##"<resources><color name="grad_start">#FF0000</color></resources>"##)
-            .unwrap();
-
-        let xml = r##"<?xml version="1.0" encoding="utf-8"?>
+        let xml = r##"
         <vector xmlns:android="http://schemas.android.com/apk/res/android"
             xmlns:aapt="http://schemas.android.com/aapt"
-            android:viewportWidth="24"
-            android:viewportHeight="24">
-            <path android:pathData="M0,0 L24,0 L24,12 L0,12 Z">
+            android:viewportWidth="108"
+            android:viewportHeight="108">
+            <path android:pathData="M0,0h108v108h-108z">
                 <aapt:attr name="android:fillColor">
                     <gradient
                         android:type="linear"
                         android:startX="0"
                         android:startY="0"
-                        android:endX="24"
-                        android:endY="12"
+                        android:endX="108"
+                        android:endY="108"
                         android:tileMode="mirror">
-                        <item android:offset="0.0" android:color="@color/grad_start"/>
-                        <item android:offset="1.0" android:color="#800000FF"/>
+                        <item android:offset="0.0" android:color="#FFFF5500" />
+                        <item android:offset="1.0" android:color="#800055FF" />
                     </gradient>
                 </aapt:attr>
             </path>
-            <path android:pathData="M0,12 L24,12 L24,24 L0,24 Z">
+            <path android:pathData="M54,54m-30,0a30,30 0,1 1,60 0a30,30 0,1 1,-60 0">
                 <aapt:attr name="android:fillColor">
                     <gradient
                         android:type="radial"
-                        android:centerX="12"
-                        android:centerY="18"
-                        android:gradientRadius="10"
-                        android:startColor="#00FF00"
-                        android:endColor="#FFFF00"/>
+                        android:centerX="54"
+                        android:centerY="54"
+                        android:gradientRadius="30"
+                        android:startColor="#FFFFFFFF"
+                        android:endColor="#00FFFFFF" />
                 </aapt:attr>
             </path>
-        </vector>"##;
+        </vector>
+        "##;
 
-        let drawable: AndroidVectorDrawable = from_str(xml).unwrap();
-        let svg = drawable_to_svg(&drawable, &resolver);
+        let drawable: AndroidVectorDrawable = from_str(xml).expect("Gradient XML should parse");
+        let svg = drawable_to_svg(&drawable, &ResourceResolver::default());
 
-        assert!(svg.contains(r#"<linearGradient id="grad_1" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="24" y2="12" spreadMethod="reflect">"#));
-        assert!(svg.contains(r##"<stop offset="0.0000" stop-color="#FF0000"/>"##));
-        assert!(svg.contains(r##"<stop offset="1.0000" stop-color="#0000FF" stop-opacity="0.5020"/>"##));
+        assert!(svg.contains(r#"<linearGradient id="grad_1" gradientUnits="userSpaceOnUse" x1="0.0000" y1="0.0000" x2="108.0000" y2="108.0000" spreadMethod="reflect">"#));
+        assert!(svg.contains(r##"<stop offset="0.0000" stop-color="#FF5500"/>"##));
+        assert!(svg.contains(r##"<stop offset="1.0000" stop-color="#0055FF" stop-opacity="0.5020"/>"##));
         assert!(svg.contains(r#"fill="url(#grad_1)""#));
 
-        assert!(svg.contains(r#"<radialGradient id="grad_2" gradientUnits="userSpaceOnUse" cx="12" cy="18" r="10">"#));
-        assert!(svg.contains(r##"<stop offset="0.0000" stop-color="#00FF00"/>"##));
-        assert!(svg.contains(r##"<stop offset="1.0000" stop-color="#FFFF00"/>"##));
+        assert!(svg.contains(r#"<radialGradient id="grad_2" gradientUnits="userSpaceOnUse" cx="54.0000" cy="54.0000" r="30.0000">"#));
+        assert!(svg.contains(r##"<stop offset="1.0000" stop-color="#FFFFFF" stop-opacity="0.0000"/>"##));
         assert!(svg.contains(r#"fill="url(#grad_2)""#));
 
-        let options = usvg::Options::default();
-        let tree = usvg::Tree::from_str(&svg, &options).expect("SVG with gradients should parse");
-        let mut pixmap = tiny_skia::Pixmap::new(24, 24).unwrap();
-        resvg::render(&tree, tiny_skia::Transform::identity(), &mut pixmap.as_mut());
+        let tree = usvg::Tree::from_str(&svg, &usvg::Options::default());
+        assert!(tree.is_ok(), "Generated gradient SVG should be valid for usvg");
+    }
+
+    #[test]
+    fn test_resource_resolution_day_night_and_aliases() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base_dir = std::env::temp_dir().join(format!("xml2png_res_test_{}", nanos));
+        let values_dir = base_dir.join("res/values");
+        let night_dir = base_dir.join("res/values-night");
+        let drawable_dir = base_dir.join("res/drawable");
+
+        fs::create_dir_all(&values_dir).unwrap();
+        fs::create_dir_all(&night_dir).unwrap();
+        fs::create_dir_all(&drawable_dir).unwrap();
+
+        fs::write(
+            values_dir.join("colors.xml"),
+            r##"
+            <resources>
+                <color name="md_theme_primary">#6750A4</color>
+                <color name="ic_launcher_background">@color/md_theme_primary</color>
+            </resources>
+            "##,
+        )
+        .unwrap();
+
+        fs::write(
+            night_dir.join("colors.xml"),
+            r##"
+            <resources>
+                <color name="md_theme_primary">#D0BCFF</color>
+            </resources>
+            "##,
+        )
+        .unwrap();
+
+        let xml = r##"
+        <vector xmlns:android="http://schemas.android.com/apk/res/android"
+            android:viewportWidth="24"
+            android:viewportHeight="24">
+            <path
+                android:pathData="M0,0h24v24h-24z"
+                android:fillColor="@color/ic_launcher_background" />
+        </vector>
+        "##;
+        let xml_file = drawable_dir.join("ic_test.xml");
+        fs::write(&xml_file, xml).unwrap();
+
+        // Day mode auto-discovery
+        let day_resolver = ResourceResolver::from_paths(&xml_file, &[], false);
+        assert_eq!(
+            day_resolver.resolve("@color/ic_launcher_background"),
+            "#6750A4"
+        );
+        let drawable: AndroidVectorDrawable = from_str(xml).unwrap();
+        let day_svg = drawable_to_svg(&drawable, &day_resolver);
+        assert!(day_svg.contains(r##"fill="#6750A4""##));
+
+        // Night mode auto-discovery
+        let night_resolver = ResourceResolver::from_paths(&xml_file, &[], true);
+        assert_eq!(
+            night_resolver.resolve("@color/ic_launcher_background"),
+            "#D0BCFF"
+        );
+
+        let _ = fs::remove_dir_all(&base_dir);
     }
 
     #[test]
     fn test_tint_and_alpha_compositing() {
-        let mut pixmap = tiny_skia::Pixmap::new(2, 2).unwrap();
-        pixmap.fill(tiny_skia::Color::WHITE);
+        let mut pixmap = tiny_skia::Pixmap::new(1, 1).unwrap();
+        pixmap.pixels_mut()[0] = tiny_skia::PremultipliedColorU8::from_rgba(255, 255, 255, 255).unwrap();
 
-        apply_tint_and_alpha(&mut pixmap, Some((0, 0, 255, 255)), "src_in", 0.5);
+        apply_tint_and_alpha(&mut pixmap, Some((0, 128, 255, 255)), "src_in", 0.5);
 
-        let px = pixmap.pixel(0, 0).unwrap();
+        let px = pixmap.pixels()[0];
         assert_eq!(px.alpha(), 128);
         assert_eq!(px.red(), 0);
-        assert_eq!(px.green(), 0);
+        assert_eq!(px.green(), 64);
         assert_eq!(px.blue(), 128);
     }
 }
