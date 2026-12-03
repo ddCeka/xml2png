@@ -194,13 +194,12 @@ fn apply_tint_and_alpha(
     }
 
     let mode = if tint_mode.is_empty() {
-        "src_in" // Android VectorDrawable's default tintMode
+        "src_in"
     } else {
         tint_mode
     };
 
     for px in pixmap.pixels_mut() {
-        // Un-premultiply destination pixel
         let da = px.alpha() as f32 / 255.0;
         let (mut dr, mut dg, mut db) = if px.alpha() > 0 {
             (
@@ -220,14 +219,12 @@ fn apply_tint_and_alpha(
             let sa = ta as f32 / 255.0;
 
             match mode {
-                // Porter-Duff SrcIn: tint color masked by vector alpha
                 "src_in" => {
                     out_a = sa * da;
                     dr = sr;
                     dg = sg;
                     db = sb;
                 }
-                // Porter-Duff SrcATop: tint composited over vector where vector is opaque
                 "src_atop" => {
                     out_a = da;
                     if da > 0.0 {
@@ -236,7 +233,6 @@ fn apply_tint_and_alpha(
                         db = sb * sa + db * (1.0 - sa);
                     }
                 }
-                // Porter-Duff Multiply: multiplies channels with premultiplied transparency blending
                 "multiply" => {
                     out_a = sa * da + sa * (1.0 - da) + da * (1.0 - sa);
                     if out_a > 0.0 {
@@ -248,7 +244,6 @@ fn apply_tint_and_alpha(
                         db = pb / out_a;
                     }
                 }
-                // Screen blend
                 "screen" => {
                     out_a = sa + da - sa * da;
                     if out_a > 0.0 {
@@ -260,7 +255,6 @@ fn apply_tint_and_alpha(
                         db = pb / out_a;
                     }
                 }
-                // Additive blend
                 "add" => {
                     out_a = (sa + da).min(1.0);
                     if out_a > 0.0 {
@@ -272,7 +266,6 @@ fn apply_tint_and_alpha(
                         db = pb / out_a;
                     }
                 }
-                // Fallback to src_in for unknown modes
                 _ => {
                     out_a = sa * da;
                     dr = sr;
@@ -282,10 +275,8 @@ fn apply_tint_and_alpha(
             }
         }
 
-        // Apply root android:alpha to final output alpha
         out_a *= clamped_alpha;
 
-        // Re-premultiply for tiny_skia::PremultipliedColorU8
         let a_u8 = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
         let r_u8 = (dr * out_a * 255.0).round().clamp(0.0, 255.0) as u8;
         let g_u8 = (dg * out_a * 255.0).round().clamp(0.0, 255.0) as u8;
@@ -437,26 +428,8 @@ fn write_svg_group(svg: &mut String, defs: &mut String, group: &Group, clip_coun
     svg.push_str("</g>");
 }
 
-/// Convert a single XML file to a PNG file, returning an error message on failure
-fn convert_file(
-    input_path: &Path,
-    output_path: &Path,
-    size: u32,
-    tint_override: Option<&str>,
-) -> Result<(), String> {
-    let xml_content = fs::read_to_string(input_path)
-        .map_err(|e| format!("Failed to read '{}': {}", input_path.display(), e))?;
-
-    let drawable: AndroidVectorDrawable = from_str(&xml_content)
-        .map_err(|e| format!("Failed to parse XML '{}': {}", input_path.display(), e))?;
-
-    if drawable.width <= 0.0 || drawable.height <= 0.0 {
-        return Err(format!(
-            "Skipping '{}': invalid or missing viewportWidth/viewportHeight",
-            input_path.display()
-        ));
-    }
-
+/// Convert parsed AndroidVectorDrawable into an SVG string
+fn drawable_to_svg(drawable: &AndroidVectorDrawable) -> String {
     let mut defs = String::new();
     let mut body = String::new();
     let mut clip_counter = 0;
@@ -483,6 +456,30 @@ fn convert_file(
 
     svg.push_str(&body);
     svg.push_str("</svg>");
+    svg
+}
+
+/// Convert a single XML file to a PNG file, returning an error message on failure
+fn convert_file(
+    input_path: &Path,
+    output_path: &Path,
+    size: u32,
+    tint_override: Option<&str>,
+) -> Result<(), String> {
+    let xml_content = fs::read_to_string(input_path)
+        .map_err(|e| format!("Failed to read '{}': {}", input_path.display(), e))?;
+
+    let drawable: AndroidVectorDrawable = from_str(&xml_content)
+        .map_err(|e| format!("Failed to parse XML '{}': {}", input_path.display(), e))?;
+
+    if drawable.width <= 0.0 || drawable.height <= 0.0 {
+        return Err(format!(
+            "Skipping '{}': invalid or missing viewportWidth/viewportHeight",
+            input_path.display()
+        ));
+    }
+
+    let svg = drawable_to_svg(&drawable);
 
     if let Some(parent) = output_path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -504,7 +501,6 @@ fn convert_file(
 
     resvg::render(&tree, transform, &mut pixmap.as_mut());
 
-    // Resolve CLI --tint override or XML android:tint (ignoring unresolved theme references like ?attr/...)
     let effective_tint_str = tint_override.unwrap_or(drawable.tint.as_str());
     let parsed_tint = parse_hex_rgba(effective_tint_str);
 
@@ -607,5 +603,123 @@ fn main() {
             eprintln!("{}", err);
             process::exit(22);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_convert_color_formats() {
+        // #AARRGGBB -> (#RRGGBB, alpha)
+        let (hex, alpha) = convert_color("#80FF5722");
+        assert_eq!(hex, "#FF5722");
+        assert!((alpha.unwrap() - (128.0 / 255.0)).abs() < 1e-4);
+
+        // #ARGB -> (#RGB, alpha)
+        let (hex, alpha) = convert_color("#F0A5");
+        assert_eq!(hex, "#0A5");
+        assert!((alpha.unwrap() - 1.0).abs() < 1e-4);
+
+        // #RRGGBB -> (#RRGGBB, None)
+        let (hex, alpha) = convert_color("  #123456  ");
+        assert_eq!(hex, "#123456");
+        assert!(alpha.is_none());
+    }
+
+    #[test]
+    fn test_parse_hex_rgba() {
+        assert_eq!(parse_hex_rgba("#F00"), Some((255, 0, 0, 255)));
+        assert_eq!(parse_hex_rgba("#8F00"), Some((255, 0, 0, 136)));
+        assert_eq!(parse_hex_rgba("#112233"), Some((0x11, 0x22, 0x33, 255)));
+        assert_eq!(parse_hex_rgba("#80112233"), Some((0x11, 0x22, 0x33, 0x80)));
+        assert_eq!(parse_hex_rgba("?attr/colorControlNormal"), None);
+    }
+
+    #[test]
+    fn test_group_transform_order() {
+        let identity = Group {
+            translate_x: 0.0,
+            translate_y: 0.0,
+            scale_x: 1.0,
+            scale_y: 1.0,
+            rotation: 0.0,
+            pivot_x: 0.0,
+            pivot_y: 0.0,
+            clip_paths: vec![],
+            paths: vec![],
+            groups: vec![],
+        };
+        assert!(build_group_transform(&identity).is_none());
+
+        let transformed = Group {
+            translate_x: 10.0,
+            translate_y: 20.0,
+            scale_x: 2.0,
+            scale_y: 0.5,
+            rotation: 45.0,
+            pivot_x: 12.0,
+            pivot_y: 12.0,
+            clip_paths: vec![],
+            paths: vec![],
+            groups: vec![],
+        };
+
+        assert_eq!(
+            build_group_transform(&transformed).unwrap(),
+            "translate(22.0000, 32.0000) rotate(45.0000) scale(2.0000, 0.5000) translate(-12.0000, -12.0000)"
+        );
+    }
+
+    #[test]
+    fn test_drawable_to_svg_generation() {
+        let xml = r#"
+        <vector xmlns:android="http://schemas.android.com/apk/res/android"
+            android:viewportWidth="24"
+            android:viewportHeight="24">
+            <group android:translateX="2" android:pivotX="12" android:pivotY="12" android:rotation="90">
+                <clip-path android:pathData="M0,0h24v24h-24z"/>
+                <path
+                    android:pathData="M12,2L2,22h20z"
+                    android:fillColor="#80FF0000"
+                    android:fillType="evenOdd"
+                    android:strokeColor="#00FF00"
+                    android:strokeWidth="2"
+                    android:strokeLineCap="round"
+                    android:strokeLineJoin="bevel"/>
+            </group>
+        </vector>
+        "#;
+
+        let drawable: AndroidVectorDrawable = from_str(xml).expect("XML should parse");
+        let svg = drawable_to_svg(&drawable);
+
+        assert!(svg.contains(r#"<svg viewBox="0 0 24.0 24.0" xmlns="http://www.w3.org/2000/svg">"#));
+        assert!(svg.contains(r#"<defs><clipPath id="clip_1"><path d="M0,0h24v24h-24z"/></clipPath></defs>"#));
+        assert!(svg.contains(r#"<g transform="translate(14.0000, 12.0000) rotate(90.0000) translate(-12.0000, -12.0000)">"#));
+        assert!(svg.contains(r#"<g clip-path="url(#clip_1)">"#));
+        assert!(svg.contains(r##"fill="#FF0000""##));
+        assert!(svg.contains(r#"fill-opacity="0.5020""#));
+        assert!(svg.contains(r#"fill-rule="evenodd""#));
+        assert!(svg.contains(r##"stroke="#00FF00""##));
+        assert!(svg.contains(r#"stroke-width="2""#));
+        assert!(svg.contains(r#"stroke-linecap="round""#));
+        assert!(svg.contains(r#"stroke-linejoin="bevel""#));
+    }
+
+    #[test]
+    fn test_tint_and_alpha_compositing() {
+        let mut pixmap = tiny_skia::Pixmap::new(1, 1).unwrap();
+        pixmap.pixels_mut()[0] = tiny_skia::PremultipliedColorU8::from_rgba(255, 255, 255, 255).unwrap();
+
+        // Tint with solid red (#FF0000) and 50% root alpha
+        apply_tint_and_alpha(&mut pixmap, Some((255, 0, 0, 255)), "src_in", 0.5);
+
+        let px = pixmap.pixels()[0];
+        assert_eq!(px.alpha(), 128);
+        assert_eq!(px.red(), 128);
+        assert_eq!(px.green(), 0);
+        assert_eq!(px.blue(), 0);
     }
 }
