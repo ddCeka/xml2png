@@ -37,10 +37,30 @@ struct VectorPath {
     fill_type: String,
 }
 
+fn default_scale() -> f64 {
+    1.0
+}
+
 #[derive(Debug, Deserialize)]
 struct Group {
+    #[serde(rename = "@translateX", default)]
+    translate_x: f64,
+    #[serde(rename = "@translateY", default)]
+    translate_y: f64,
+    #[serde(rename = "@scaleX", default = "default_scale")]
+    scale_x: f64,
+    #[serde(rename = "@scaleY", default = "default_scale")]
+    scale_y: f64,
+    #[serde(rename = "@rotation", default)]
+    rotation: f64,
+    #[serde(rename = "@pivotX", default)]
+    pivot_x: f64,
+    #[serde(rename = "@pivotY", default)]
+    pivot_y: f64,
     #[serde(rename = "path", default)]
     paths: Vec<VectorPath>,
+    #[serde(rename = "group", default)]
+    groups: Vec<Group>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -92,7 +112,6 @@ fn write_svg_path(svg: &mut String, path: &VectorPath) {
     }
 
     if let Some(opacity) = fill_opacity {
-        // Omit redundant fill-opacity="1.0000" for fully opaque colors
         if (opacity - 1.0).abs() > f32::EPSILON {
             write!(svg, r#" fill-opacity="{:.4}""#, opacity).unwrap();
         }
@@ -105,6 +124,65 @@ fn write_svg_path(svg: &mut String, path: &VectorPath) {
     }
 
     svg.push_str("/>");
+}
+
+/// Build an SVG transform attribute string following Android's transform order:
+/// translate(tx + px, ty + py) -> rotate(rotation) -> scale(sx, sy) -> translate(-px, -py)
+fn build_group_transform(group: &Group) -> Option<String> {
+    let has_translate = group.translate_x != 0.0 || group.translate_y != 0.0;
+    let has_rotation = group.rotation != 0.0;
+    let has_scale = (group.scale_x - 1.0).abs() > f64::EPSILON
+        || (group.scale_y - 1.0).abs() > f64::EPSILON;
+    let has_pivot = group.pivot_x != 0.0 || group.pivot_y != 0.0;
+
+    if !has_translate && !has_rotation && !has_scale {
+        return None;
+    }
+
+    let mut ops = Vec::new();
+
+    if has_translate || has_pivot {
+        ops.push(format!(
+            "translate({:.4}, {:.4})",
+            group.translate_x + group.pivot_x,
+            group.translate_y + group.pivot_y
+        ));
+    }
+
+    if has_rotation {
+        ops.push(format!("rotate({:.4})", group.rotation));
+    }
+
+    if has_scale {
+        ops.push(format!("scale({:.4}, {:.4})", group.scale_x, group.scale_y));
+    }
+
+    if has_pivot {
+        ops.push(format!(
+            "translate({:.4}, {:.4})",
+            -group.pivot_x, -group.pivot_y
+        ));
+    }
+
+    Some(ops.join(" "))
+}
+
+/// Recursively render a <group> and any nested child <group> elements
+fn write_svg_group(svg: &mut String, group: &Group) {
+    match build_group_transform(group) {
+        Some(transform) => write!(svg, r#"<g transform="{}">"#, transform).unwrap(),
+        None => svg.push_str("<g>"),
+    }
+
+    for path in &group.paths {
+        write_svg_path(svg, path);
+    }
+
+    for child_group in &group.groups {
+        write_svg_group(svg, child_group);
+    }
+
+    svg.push_str("</g>");
 }
 
 fn main() {
@@ -153,11 +231,7 @@ fn main() {
     }
 
     for group in &drawable.groups {
-        svg.push_str("<g>");
-        for path in &group.paths {
-            write_svg_path(&mut svg, path);
-        }
-        svg.push_str("</g>");
+        write_svg_group(&mut svg, group);
     }
 
     svg.push_str("</svg>");
