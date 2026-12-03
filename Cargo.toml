@@ -2,6 +2,8 @@
 name = "xml2png"
 version = "0.1.0"
 edition = "2021"
+authors = ["ddCeka"]
+description = "Convert Android Vector Drawable XML file(s) to PNG"
 license = "GPL-3.0-only"
 
 [dependencies]
@@ -10,3 +12,8 @@ quick-xml = { version = "0.37", features = ["serialize"] }
 rayon = "1.10"
 resvg = "0.45"
 serde = { version = "1.0", features = ["derive"] }
+
+[profile.release]
+strip = true
+lto = true
+codegen-units = 1
