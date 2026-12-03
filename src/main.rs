@@ -28,6 +28,10 @@ struct Args {
     #[arg(short, long)]
     recursive: bool,
 
+    /// Override root tint color (e.g. "#FF0000" or "#80FFFFFF")
+    #[arg(short, long)]
+    tint: Option<String>,
+
     /// Positional arguments: [INPUT] [OUTPUT]
     #[arg(value_name = "ARGS")]
     positional: Vec<PathBuf>,
@@ -106,6 +110,12 @@ struct AndroidVectorDrawable {
     width: f64,
     #[serde(rename = "@viewportHeight", default)]
     height: f64,
+    #[serde(rename = "@alpha", default = "default_alpha")]
+    alpha: f32,
+    #[serde(rename = "@tint", default)]
+    tint: String,
+    #[serde(rename = "@tintMode", default)]
+    tint_mode: String,
     #[serde(rename = "path", default)]
     paths: Vec<VectorPath>,
     #[serde(rename = "group", default)]
@@ -133,6 +143,158 @@ fn convert_color(android_color: &str) -> (String, Option<f32>) {
     }
 
     (trimmed.to_string(), None)
+}
+
+/// Parse an Android/SVG hex color string (#RGB, #ARGB, #RRGGBB, #AARRGGBB) into RGBA bytes
+fn parse_hex_rgba(color: &str) -> Option<(u8, u8, u8, u8)> {
+    let hex = color.trim().strip_prefix('#')?;
+    match hex.len() {
+        3 => {
+            let r = u8::from_str_radix(&hex[0..1], 16).ok()? * 17;
+            let g = u8::from_str_radix(&hex[1..2], 16).ok()? * 17;
+            let b = u8::from_str_radix(&hex[2..3], 16).ok()? * 17;
+            Some((r, g, b, 255))
+        }
+        4 => {
+            let a = u8::from_str_radix(&hex[0..1], 16).ok()? * 17;
+            let r = u8::from_str_radix(&hex[1..2], 16).ok()? * 17;
+            let g = u8::from_str_radix(&hex[2..3], 16).ok()? * 17;
+            let b = u8::from_str_radix(&hex[3..4], 16).ok()? * 17;
+            Some((r, g, b, a))
+        }
+        6 => {
+            let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+            let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+            let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+            Some((r, g, b, 255))
+        }
+        8 => {
+            let a = u8::from_str_radix(&hex[0..2], 16).ok()?;
+            let r = u8::from_str_radix(&hex[2..4], 16).ok()?;
+            let g = u8::from_str_radix(&hex[4..6], 16).ok()?;
+            let b = u8::from_str_radix(&hex[6..8], 16).ok()?;
+            Some((r, g, b, a))
+        }
+        _ => None,
+    }
+}
+
+/// Apply Android's Porter-Duff tint modes and root alpha directly to the rendered premultiplied pixmap
+fn apply_tint_and_alpha(
+    pixmap: &mut tiny_skia::Pixmap,
+    tint: Option<(u8, u8, u8, u8)>,
+    tint_mode: &str,
+    root_alpha: f32,
+) {
+    let clamped_alpha = root_alpha.clamp(0.0, 1.0);
+    let has_alpha = (clamped_alpha - 1.0).abs() > f32::EPSILON;
+
+    if tint.is_none() && !has_alpha {
+        return;
+    }
+
+    let mode = if tint_mode.is_empty() {
+        "src_in" // Android VectorDrawable's default tintMode
+    } else {
+        tint_mode
+    };
+
+    for px in pixmap.pixels_mut() {
+        // Un-premultiply destination pixel
+        let da = px.alpha() as f32 / 255.0;
+        let (mut dr, mut dg, mut db) = if px.alpha() > 0 {
+            (
+                px.red() as f32 / px.alpha() as f32,
+                px.green() as f32 / px.alpha() as f32,
+                px.blue() as f32 / px.alpha() as f32,
+            )
+        } else {
+            (0.0, 0.0, 0.0)
+        };
+        let mut out_a = da;
+
+        if let Some((tr, tg, tb, ta)) = tint {
+            let sr = tr as f32 / 255.0;
+            let sg = tg as f32 / 255.0;
+            let sb = tb as f32 / 255.0;
+            let sa = ta as f32 / 255.0;
+
+            match mode {
+                // Porter-Duff SrcIn: tint color masked by vector alpha
+                "src_in" => {
+                    out_a = sa * da;
+                    dr = sr;
+                    dg = sg;
+                    db = sb;
+                }
+                // Porter-Duff SrcATop: tint composited over vector where vector is opaque
+                "src_atop" => {
+                    out_a = da;
+                    if da > 0.0 {
+                        dr = sr * sa + dr * (1.0 - sa);
+                        dg = sg * sa + dg * (1.0 - sa);
+                        db = sb * sa + db * (1.0 - sa);
+                    }
+                }
+                // Porter-Duff Multiply: multiplies channels with premultiplied transparency blending
+                "multiply" => {
+                    out_a = sa * da + sa * (1.0 - da) + da * (1.0 - sa);
+                    if out_a > 0.0 {
+                        let pr = sr * sa * dr * da + sr * sa * (1.0 - da) + dr * da * (1.0 - sa);
+                        let pg = sg * sa * dg * da + sg * sa * (1.0 - da) + dg * da * (1.0 - sa);
+                        let pb = sb * sa * db * da + sb * sa * (1.0 - da) + db * da * (1.0 - sa);
+                        dr = pr / out_a;
+                        dg = pg / out_a;
+                        db = pb / out_a;
+                    }
+                }
+                // Screen blend
+                "screen" => {
+                    out_a = sa + da - sa * da;
+                    if out_a > 0.0 {
+                        let pr = sr * sa + dr * da - (sr * sa) * (dr * da);
+                        let pg = sg * sa + dg * da - (sg * sa) * (dg * da);
+                        let pb = sb * sa + db * da - (sb * sa) * (db * da);
+                        dr = pr / out_a;
+                        dg = pg / out_a;
+                        db = pb / out_a;
+                    }
+                }
+                // Additive blend
+                "add" => {
+                    out_a = (sa + da).min(1.0);
+                    if out_a > 0.0 {
+                        let pr = (sr * sa + dr * da).min(1.0);
+                        let pg = (sg * sa + dg * da).min(1.0);
+                        let pb = (sb * sa + db * da).min(1.0);
+                        dr = pr / out_a;
+                        dg = pg / out_a;
+                        db = pb / out_a;
+                    }
+                }
+                // Fallback to src_in for unknown modes
+                _ => {
+                    out_a = sa * da;
+                    dr = sr;
+                    dg = sg;
+                    db = sb;
+                }
+            }
+        }
+
+        // Apply root android:alpha to final output alpha
+        out_a *= clamped_alpha;
+
+        // Re-premultiply for tiny_skia::PremultipliedColorU8
+        let a_u8 = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
+        let r_u8 = (dr * out_a * 255.0).round().clamp(0.0, 255.0) as u8;
+        let g_u8 = (dg * out_a * 255.0).round().clamp(0.0, 255.0) as u8;
+        let b_u8 = (db * out_a * 255.0).round().clamp(0.0, 255.0) as u8;
+
+        if let Some(premul) = tiny_skia::PremultipliedColorU8::from_rgba(r_u8, g_u8, b_u8, a_u8) {
+            *px = premul;
+        }
+    }
 }
 
 /// Combine hex alpha channel and explicit alpha attribute (e.g. fillAlpha / strokeAlpha)
@@ -239,13 +401,11 @@ fn build_group_transform(group: &Group) -> Option<String> {
 
 /// Recursively render a <group> with optional <clip-path> definitions and nested child <group> elements
 fn write_svg_group(svg: &mut String, defs: &mut String, group: &Group, clip_counter: &mut usize) {
-    // Outer <g> applies the group's coordinate transform so any <clipPath> operates in the group's local space
     match build_group_transform(group) {
         Some(transform) => write!(svg, r#"<g transform="{}">"#, transform).unwrap(),
         None => svg.push_str("<g>"),
     }
 
-    // Wrap group contents in nested <g clip-path="url(#...)"> elements for each <clip-path>
     let mut active_clips = 0;
     for clip in &group.clip_paths {
         if !clip.path_data.trim().is_empty() {
@@ -278,7 +438,12 @@ fn write_svg_group(svg: &mut String, defs: &mut String, group: &Group, clip_coun
 }
 
 /// Convert a single XML file to a PNG file, returning an error message on failure
-fn convert_file(input_path: &Path, output_path: &Path, size: u32) -> Result<(), String> {
+fn convert_file(
+    input_path: &Path,
+    output_path: &Path,
+    size: u32,
+    tint_override: Option<&str>,
+) -> Result<(), String> {
     let xml_content = fs::read_to_string(input_path)
         .map_err(|e| format!("Failed to read '{}': {}", input_path.display(), e))?;
 
@@ -339,6 +504,12 @@ fn convert_file(input_path: &Path, output_path: &Path, size: u32) -> Result<(), 
 
     resvg::render(&tree, transform, &mut pixmap.as_mut());
 
+    // Resolve CLI --tint override or XML android:tint (ignoring unresolved theme references like ?attr/...)
+    let effective_tint_str = tint_override.unwrap_or(drawable.tint.as_str());
+    let parsed_tint = parse_hex_rgba(effective_tint_str);
+
+    apply_tint_and_alpha(&mut pixmap, parsed_tint, &drawable.tint_mode, drawable.alpha);
+
     pixmap
         .save_png(output_path)
         .map_err(|e| format!("Failed to save '{}': {}", output_path.display(), e))
@@ -390,6 +561,8 @@ fn main() {
         process::exit(22);
     }
 
+    let tint_override = args.tint.as_deref();
+
     if input_path.is_dir() {
         let out_dir = output_arg.unwrap_or_else(|| input_path.clone());
         let mut xml_files = Vec::new();
@@ -411,7 +584,7 @@ fn main() {
             let rel_path = xml_path.strip_prefix(&input_path).unwrap_or(xml_path);
             let target_png = out_dir.join(rel_path).with_extension("png");
 
-            match convert_file(xml_path, &target_png, args.size) {
+            match convert_file(xml_path, &target_png, args.size, tint_override) {
                 Ok(()) => {
                     converted.fetch_add(1, Ordering::Relaxed);
                 }
@@ -430,7 +603,7 @@ fn main() {
     } else {
         let output_path = output_arg.unwrap_or_else(|| input_path.with_extension("png"));
 
-        if let Err(err) = convert_file(&input_path, &output_path, args.size) {
+        if let Err(err) = convert_file(&input_path, &output_path, args.size, tint_override) {
             eprintln!("{}", err);
             process::exit(22);
         }
