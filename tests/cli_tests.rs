@@ -19,14 +19,26 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-fn unique_temp_dir(prefix: &str) -> PathBuf {
+fn temp_test_dir(suffix: &str) -> PathBuf {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let dir = std::env::temp_dir().join(format!("{}_{}_{}", prefix, std::process::id(), nanos));
+    let dir = std::env::temp_dir().join(format!("xml2png_test_{}_{}", suffix, nanos));
     fs::create_dir_all(&dir).unwrap();
     dir
+}
+
+fn sample_vector_xml() -> &'static str {
+    r##"<vector xmlns:android="http://schemas.android.com/apk/res/android"
+        android:width="24dp"
+        android:height="24dp"
+        android:viewportWidth="24.0"
+        android:viewportHeight="24.0">
+        <path
+            android:fillColor="#FF2196F3"
+            android:pathData="M12,2L2,22h20L12,2z"/>
+    </vector>"##
 }
 
 #[test]
@@ -49,23 +61,13 @@ fn test_nonexistent_file_exits_with_code_22() {
 #[test]
 fn test_single_file_conversion_with_custom_size() {
     let bin = env!("CARGO_BIN_EXE_xml2png");
-    let temp_dir = unique_temp_dir("xml2png_single");
-    let xml_path = temp_dir.join("ic_test.xml");
-    let png_path = temp_dir.join("ic_test.png");
+    let dir = temp_test_dir("single");
+    let xml_path = dir.join("icon.xml");
+    let png_path = dir.join("icon_64.png");
 
-    let sample_xml = r##"<vector xmlns:android="http://schemas.android.com/apk/res/android"
-        android:width="24dp"
-        android:height="24dp"
-        android:viewportWidth="24"
-        android:viewportHeight="24">
-        <path
-            android:fillColor="#FF2196F3"
-            android:pathData="M2,2 L22,2 L22,22 L2,22 Z" />
-    </vector>"##;
+    fs::write(&xml_path, sample_vector_xml()).unwrap();
 
-    fs::write(&xml_path, sample_xml).unwrap();
-
-    let status = Command::new(bin)
+    let output = Command::new(bin)
         .args([
             "--input",
             xml_path.to_str().unwrap(),
@@ -74,49 +76,37 @@ fn test_single_file_conversion_with_custom_size() {
             "--size",
             "64",
         ])
-        .status()
+        .output()
         .unwrap();
 
-    assert!(status.success());
+    assert!(output.status.success(), "stderr: {}", String::from_utf8_lossy(&output.stderr));
     assert!(png_path.exists());
 
     let png_bytes = fs::read(&png_path).unwrap();
-    assert_eq!(&png_bytes[0..8], b"PNG
-
-");
+    assert_eq!(&png_bytes[0..8], &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
 
+    // PNG IHDR width and height are big-endian u32 at bytes 16..20 and 20..24
     let width = u32::from_be_bytes(png_bytes[16..20].try_into().unwrap());
     let height = u32::from_be_bytes(png_bytes[20..24].try_into().unwrap());
     assert_eq!(width, 64);
     assert_eq!(height, 64);
 
-    let _ = fs::remove_dir_all(&temp_dir);
+    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn test_recursive_batch_directory_conversion() {
     let bin = env!("CARGO_BIN_EXE_xml2png");
-    let temp_dir = unique_temp_dir("xml2png_batch");
-    let in_dir = temp_dir.join("res");
+    let dir = temp_test_dir("batch");
+    let in_dir = dir.join("res");
     let nested_dir = in_dir.join("drawable-anydpi");
-    let out_dir = temp_dir.join("out");
+    let out_dir = dir.join("out");
 
     fs::create_dir_all(&nested_dir).unwrap();
+    fs::write(in_dir.join("a.xml"), sample_vector_xml()).unwrap();
+    fs::write(nested_dir.join("b.xml"), sample_vector_xml()).unwrap();
 
-    let sample_xml = r##"<vector xmlns:android="http://schemas.android.com/apk/res/android"
-        android:width="24dp"
-        android:height="24dp"
-        android:viewportWidth="24"
-        android:viewportHeight="24">
-        <path
-            android:fillColor="#4CAF50"
-            android:pathData="M4,4 L20,4 L12,20 Z" />
-    </vector>"##;
-
-    fs::write(in_dir.join("icon_root.xml"), sample_xml).unwrap();
-    fs::write(nested_dir.join("icon_nested.xml"), sample_xml).unwrap();
-
-    let status = Command::new(bin)
+    let output = Command::new(bin)
         .args([
             in_dir.to_str().unwrap(),
             out_dir.to_str().unwrap(),
@@ -124,12 +114,12 @@ fn test_recursive_batch_directory_conversion() {
             "--size",
             "32",
         ])
-        .status()
+        .output()
         .unwrap();
 
-    assert!(status.success());
-    assert!(out_dir.join("icon_root.png").exists());
-    assert!(out_dir.join("drawable-anydpi").join("icon_nested.png").exists());
+    assert!(output.status.success(), "stderr: {}", String::from_utf8_lossy(&output.stderr));
+    assert!(out_dir.join("a.png").exists());
+    assert!(out_dir.join("drawable-anydpi").join("b.png").exists());
 
-    let _ = fs::remove_dir_all(&temp_dir);
+    let _ = fs::remove_dir_all(&dir);
 }
