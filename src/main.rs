@@ -1,26 +1,32 @@
 use clap::Parser;
 use quick_xml::de::from_str;
+use rayon::prelude::*;
 use resvg::{tiny_skia, usvg};
 use serde::Deserialize;
 use std::fmt::Write as FmtWrite;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[derive(Parser, Debug)]
-#[command(about = "Convert Android Vector Drawable XML to PNG")]
+#[command(about = "Convert Android Vector Drawable XML file(s) to PNG")]
 struct Args {
-    /// Input android vector xml file (flag)
+    /// Input android vector xml file or directory (flag)
     #[arg(long = "input")]
     input_flag: Option<PathBuf>,
 
-    /// Output png file (flag)
+    /// Output png file or directory (flag)
     #[arg(long = "output")]
     output_flag: Option<PathBuf>,
 
     /// Output width and height in pixels
     #[arg(short, long, default_value_t = 512, value_parser = clap::value_parser!(u32).range(1..))]
     size: u32,
+
+    /// Recursively search subdirectories when input is a directory
+    #[arg(short, long)]
+    recursive: bool,
 
     /// Positional arguments: [INPUT] [OUTPUT]
     #[arg(value_name = "ARGS")]
@@ -82,14 +88,12 @@ fn convert_color(android_color: &str) -> (String, Option<f32>) {
 
     if trimmed.starts_with('#') {
         if trimmed.len() == 9 {
-            // #AARRGGBB -> (#RRGGBB, AA / 255.0)
             if let Ok(alpha) = u8::from_str_radix(&trimmed[1..3], 16) {
                 let rgb = format!("#{}", &trimmed[3..]);
                 let opacity = (alpha as f32) / 255.0;
                 return (rgb, Some(opacity));
             }
         } else if trimmed.len() == 5 {
-            // #ARGB -> (#RGB, A / 15.0)
             if let Ok(alpha) = u8::from_str_radix(&trimmed[1..2], 16) {
                 let rgb = format!("#{}", &trimmed[2..]);
                 let opacity = (alpha as f32) / 15.0;
@@ -126,8 +130,7 @@ fn write_svg_path(svg: &mut String, path: &VectorPath) {
     svg.push_str("/>");
 }
 
-/// Build an SVG transform attribute string following Android's transform order:
-/// translate(tx + px, ty + py) -> rotate(rotation) -> scale(sx, sy) -> translate(-px, -py)
+/// Build an SVG transform attribute string following Android's transform order
 fn build_group_transform(group: &Group) -> Option<String> {
     let has_translate = group.translate_x != 0.0 || group.translate_y != 0.0;
     let has_rotation = group.rotation != 0.0;
@@ -185,39 +188,21 @@ fn write_svg_group(svg: &mut String, group: &Group) {
     svg.push_str("</g>");
 }
 
-fn main() {
-    let args = Args::parse();
+/// Convert a single XML file to a PNG file, returning an error message on failure
+fn convert_file(input_path: &Path, output_path: &Path, size: u32) -> Result<(), String> {
+    let xml_content = fs::read_to_string(input_path)
+        .map_err(|e| format!("Failed to read '{}': {}", input_path.display(), e))?;
 
-    let input_file = args
-        .input_flag
-        .or_else(|| args.positional.first().cloned());
+    let drawable: AndroidVectorDrawable = from_str(&xml_content)
+        .map_err(|e| format!("Failed to parse XML '{}': {}", input_path.display(), e))?;
 
-    let input_path = match input_file {
-        Some(path) if !path.as_os_str().is_empty() => path,
-        _ => {
-            println!("Missing input file name (android xml vector drawable).");
-            process::exit(11);
-        }
-    };
+    if drawable.width <= 0.0 || drawable.height <= 0.0 {
+        return Err(format!(
+            "Skipping '{}': invalid or missing viewportWidth/viewportHeight",
+            input_path.display()
+        ));
+    }
 
-    let output_path = args
-        .output_flag
-        .or_else(|| args.positional.get(1).cloned())
-        .unwrap_or_else(|| input_path.with_extension("png"));
-
-    // Load Android Vector Drawable XML
-    let xml_content = match fs::read_to_string(&input_path) {
-        Ok(content) => content,
-        Err(err) => {
-            println!("Error opening file: {}", err);
-            process::exit(22);
-        }
-    };
-
-    let drawable: AndroidVectorDrawable =
-        from_str(&xml_content).expect("Failed to parse Android Vector XML");
-
-    // Build SVG string in memory
     let mut svg = String::new();
     write!(
         &mut svg,
@@ -236,22 +221,120 @@ fn main() {
 
     svg.push_str("</svg>");
 
-    // Render directly from memory to PNG at the requested resolution
-    svg_str_to_png(&svg, &output_path, args.size);
-}
+    if let Some(parent) = output_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed to create directory '{}': {}", parent.display(), e))?;
+        }
+    }
 
-fn svg_str_to_png(svg_str: &str, out_file: &Path, size: u32) {
     let options = usvg::Options::default();
-    let tree = usvg::Tree::from_str(svg_str, &options).expect("Failed to parse SVG");
+    let tree = usvg::Tree::from_str(&svg, &options)
+        .map_err(|e| format!("Failed to parse SVG for '{}': {}", input_path.display(), e))?;
 
-    let mut pixmap = tiny_skia::Pixmap::new(size, size).expect("Failed to create pixel buffer");
+    let mut pixmap = tiny_skia::Pixmap::new(size, size)
+        .ok_or_else(|| format!("Failed to allocate {}x{} pixel buffer", size, size))?;
 
-    // Scale the SVG viewBox to fit the target canvas
     let sx = size as f32 / tree.size().width();
     let sy = size as f32 / tree.size().height();
     let transform = tiny_skia::Transform::from_scale(sx, sy);
 
     resvg::render(&tree, transform, &mut pixmap.as_mut());
 
-    pixmap.save_png(out_file).expect("Failed to save PNG file");
+    pixmap
+        .save_png(output_path)
+        .map_err(|e| format!("Failed to save '{}': {}", output_path.display(), e))
+}
+
+/// Collect all `.xml` files inside a directory (optionally recursively)
+fn collect_xml_files(dir: &Path, recursive: bool, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    let entries = fs::read_dir(dir)
+        .map_err(|e| format!("Failed to read directory '{}': {}", dir.display(), e))?;
+
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("Directory entry error: {}", e))?;
+        let path = entry.path();
+
+        if path.is_dir() && recursive {
+            collect_xml_files(&path, true, out)?;
+        } else if path.is_file() {
+            if let Some(ext) = path.extension() {
+                if ext.eq_ignore_ascii_case("xml") {
+                    out.push(path);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn main() {
+    let args = Args::parse();
+
+    let input_file = args
+        .input_flag
+        .or_else(|| args.positional.first().cloned());
+
+    let input_path = match input_file {
+        Some(path) if !path.as_os_str().is_empty() => path,
+        _ => {
+            println!("Missing input file or directory name (android xml vector drawable).");
+            process::exit(11);
+        }
+    };
+
+    let output_arg = args
+        .output_flag
+        .or_else(|| args.positional.get(1).cloned());
+
+    if !input_path.exists() {
+        println!("Error opening path: '{}' does not exist", input_path.display());
+        process::exit(22);
+    }
+
+    if input_path.is_dir() {
+        let out_dir = output_arg.unwrap_or_else(|| input_path.clone());
+        let mut xml_files = Vec::new();
+
+        if let Err(err) = collect_xml_files(&input_path, args.recursive, &mut xml_files) {
+            eprintln!("{}", err);
+            process::exit(22);
+        }
+
+        if xml_files.is_empty() {
+            println!("No .xml files found in '{}'.", input_path.display());
+            return;
+        }
+
+        let converted = AtomicUsize::new(0);
+        let failed = AtomicUsize::new(0);
+
+        xml_files.par_iter().for_each(|xml_path| {
+            let rel_path = xml_path.strip_prefix(&input_path).unwrap_or(xml_path);
+            let target_png = out_dir.join(rel_path).with_extension("png");
+
+            match convert_file(xml_path, &target_png, args.size) {
+                Ok(()) => {
+                    converted.fetch_add(1, Ordering::Relaxed);
+                }
+                Err(err) => {
+                    eprintln!("{}", err);
+                    failed.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        });
+
+        println!(
+            "Batch complete: {} converted, {} failed.",
+            converted.load(Ordering::Relaxed),
+            failed.load(Ordering::Relaxed)
+        );
+    } else {
+        let output_path = output_arg.unwrap_or_else(|| input_path.with_extension("png"));
+
+        if let Err(err) = convert_file(&input_path, &output_path, args.size) {
+            eprintln!("{}", err);
+            process::exit(22);
+        }
+    }
 }
