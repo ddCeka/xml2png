@@ -472,7 +472,7 @@ fn convert_file(
     let mut svg = String::new();
     write!(
         &mut svg,
-        r#"<svg viewBox="0 0 {:.1} {:.1}" xmlns="http://w3.org">"#,
+        r#"<svg viewBox="0 0 {:.1} {:.1}" xmlns="http://www.w3.org/2000/svg">"#,
         drawable.width, drawable.height
     )
     .unwrap();
