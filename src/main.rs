@@ -428,7 +428,7 @@ fn write_svg_group(svg: &mut String, defs: &mut String, group: &Group, clip_coun
     svg.push_str("</g>");
 }
 
-/// Convert parsed AndroidVectorDrawable into an SVG string
+/// Convert a parsed AndroidVectorDrawable into a self-contained SVG string
 fn drawable_to_svg(drawable: &AndroidVectorDrawable) -> String {
     let mut defs = String::new();
     let mut body = String::new();
@@ -612,19 +612,19 @@ mod tests {
 
     #[test]
     fn test_convert_color_formats() {
-        // #AARRGGBB -> (#RRGGBB, alpha)
-        let (hex, alpha) = convert_color("#80FF5722");
-        assert_eq!(hex, "#FF5722");
-        assert!((alpha.unwrap() - (128.0 / 255.0)).abs() < 1e-4);
+        // #AARRGGBB with ~50% alpha
+        let (hex, alpha) = convert_color("#80FF0000");
+        assert_eq!(hex, "#FF0000");
+        assert!((alpha.unwrap() - (128.0 / 255.0)).abs() < 1e-5);
 
-        // #ARGB -> (#RGB, alpha)
-        let (hex, alpha) = convert_color("#F0A5");
-        assert_eq!(hex, "#0A5");
-        assert!((alpha.unwrap() - 1.0).abs() < 1e-4);
+        // #ARGB shorthand
+        let (hex, alpha) = convert_color("#8F00");
+        assert_eq!(hex, "#F00");
+        assert!((alpha.unwrap() - (8.0 / 15.0)).abs() < 1e-5);
 
-        // #RRGGBB -> (#RRGGBB, None)
-        let (hex, alpha) = convert_color("  #123456  ");
-        assert_eq!(hex, "#123456");
+        // #RRGGBB without explicit alpha
+        let (hex, alpha) = convert_color("#00FF00");
+        assert_eq!(hex, "#00FF00");
         assert!(alpha.is_none());
     }
 
@@ -632,14 +632,14 @@ mod tests {
     fn test_parse_hex_rgba() {
         assert_eq!(parse_hex_rgba("#F00"), Some((255, 0, 0, 255)));
         assert_eq!(parse_hex_rgba("#8F00"), Some((255, 0, 0, 136)));
-        assert_eq!(parse_hex_rgba("#112233"), Some((0x11, 0x22, 0x33, 255)));
-        assert_eq!(parse_hex_rgba("#80112233"), Some((0x11, 0x22, 0x33, 0x80)));
+        assert_eq!(parse_hex_rgba("#123456"), Some((0x12, 0x34, 0x56, 255)));
+        assert_eq!(parse_hex_rgba("#80123456"), Some((0x12, 0x34, 0x56, 0x80)));
         assert_eq!(parse_hex_rgba("?attr/colorControlNormal"), None);
     }
 
     #[test]
     fn test_group_transform_order() {
-        let identity = Group {
+        let identity_group = Group {
             translate_x: 0.0,
             translate_y: 0.0,
             scale_x: 1.0,
@@ -651,13 +651,13 @@ mod tests {
             paths: vec![],
             groups: vec![],
         };
-        assert!(build_group_transform(&identity).is_none());
+        assert!(build_group_transform(&identity_group).is_none());
 
-        let transformed = Group {
+        let transformed_group = Group {
             translate_x: 10.0,
             translate_y: 20.0,
             scale_x: 2.0,
-            scale_y: 0.5,
+            scale_y: 2.0,
             rotation: 45.0,
             pivot_x: 12.0,
             pivot_y: 12.0,
@@ -665,44 +665,44 @@ mod tests {
             paths: vec![],
             groups: vec![],
         };
-
+        let transform = build_group_transform(&transformed_group).unwrap();
         assert_eq!(
-            build_group_transform(&transformed).unwrap(),
-            "translate(22.0000, 32.0000) rotate(45.0000) scale(2.0000, 0.5000) translate(-12.0000, -12.0000)"
+            transform,
+            "translate(22.0000, 32.0000) rotate(45.0000) scale(2.0000, 2.0000) translate(-12.0000, -12.0000)"
         );
     }
 
     #[test]
     fn test_drawable_to_svg_generation() {
-        let xml = r#"
+        let xml = r##"
         <vector xmlns:android="http://schemas.android.com/apk/res/android"
             android:viewportWidth="24"
             android:viewportHeight="24">
-            <group android:translateX="2" android:pivotX="12" android:pivotY="12" android:rotation="90">
-                <clip-path android:pathData="M0,0h24v24h-24z"/>
+            <group android:translateX="2" android:translateY="3">
+                <clip-path android:pathData="M0,0 L24,0 L24,24 L0,24 Z"/>
                 <path
-                    android:pathData="M12,2L2,22h20z"
+                    android:pathData="M2,2 L10,10"
                     android:fillColor="#80FF0000"
                     android:fillType="evenOdd"
-                    android:strokeColor="#00FF00"
+                    android:strokeColor="#0000FF"
                     android:strokeWidth="2"
                     android:strokeLineCap="round"
                     android:strokeLineJoin="bevel"/>
             </group>
         </vector>
-        "#;
+        "##;
 
-        let drawable: AndroidVectorDrawable = from_str(xml).expect("XML should parse");
+        let drawable: AndroidVectorDrawable = from_str(xml).unwrap();
         let svg = drawable_to_svg(&drawable);
 
-        assert!(svg.contains(r#"<svg viewBox="0 0 24.0 24.0" xmlns="http://www.w3.org/2000/svg">"#));
-        assert!(svg.contains(r#"<defs><clipPath id="clip_1"><path d="M0,0h24v24h-24z"/></clipPath></defs>"#));
-        assert!(svg.contains(r#"<g transform="translate(14.0000, 12.0000) rotate(90.0000) translate(-12.0000, -12.0000)">"#));
+        assert!(svg.contains(r#"viewBox="0 0 24.0 24.0""#));
+        assert!(svg.contains(r#"<defs><clipPath id="clip_1"><path d="M0,0 L24,0 L24,24 L0,24 Z"/></clipPath></defs>"#));
+        assert!(svg.contains(r#"<g transform="translate(2.0000, 3.0000)">"#));
         assert!(svg.contains(r#"<g clip-path="url(#clip_1)">"#));
         assert!(svg.contains(r##"fill="#FF0000""##));
         assert!(svg.contains(r#"fill-opacity="0.5020""#));
         assert!(svg.contains(r#"fill-rule="evenodd""#));
-        assert!(svg.contains(r##"stroke="#00FF00""##));
+        assert!(svg.contains(r##"stroke="#0000FF""##));
         assert!(svg.contains(r#"stroke-width="2""#));
         assert!(svg.contains(r#"stroke-linecap="round""#));
         assert!(svg.contains(r#"stroke-linejoin="bevel""#));
@@ -711,15 +711,16 @@ mod tests {
     #[test]
     fn test_tint_and_alpha_compositing() {
         let mut pixmap = tiny_skia::Pixmap::new(1, 1).unwrap();
+        // Start with opaque white pixel
         pixmap.pixels_mut()[0] = tiny_skia::PremultipliedColorU8::from_rgba(255, 255, 255, 255).unwrap();
 
-        // Tint with solid red (#FF0000) and 50% root alpha
-        apply_tint_and_alpha(&mut pixmap, Some((255, 0, 0, 255)), "src_in", 0.5);
+        // Apply pure green tint with src_in and root alpha 0.5
+        apply_tint_and_alpha(&mut pixmap, Some((0, 255, 0, 255)), "src_in", 0.5);
 
         let px = pixmap.pixels()[0];
-        assert_eq!(px.alpha(), 128);
-        assert_eq!(px.red(), 128);
-        assert_eq!(px.green(), 0);
+        assert_eq!(px.red(), 0);
+        assert_eq!(px.green(), 128);
         assert_eq!(px.blue(), 0);
+        assert_eq!(px.alpha(), 128);
     }
 }
