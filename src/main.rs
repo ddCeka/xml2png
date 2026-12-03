@@ -65,6 +65,12 @@ struct VectorPath {
     stroke_miter_limit: Option<f64>,
 }
 
+#[derive(Debug, Deserialize)]
+struct ClipPath {
+    #[serde(rename = "@pathData", default)]
+    path_data: String,
+}
+
 fn default_scale() -> f64 {
     1.0
 }
@@ -85,6 +91,8 @@ struct Group {
     pivot_x: f64,
     #[serde(rename = "@pivotY", default)]
     pivot_y: f64,
+    #[serde(rename = "clip-path", default)]
+    clip_paths: Vec<ClipPath>,
     #[serde(rename = "path", default)]
     paths: Vec<VectorPath>,
     #[serde(rename = "group", default)]
@@ -143,7 +151,6 @@ fn write_svg_path(svg: &mut String, path: &VectorPath) {
 
     write!(svg, r#"<path d="{}""#, path.path_data).unwrap();
 
-    // Android defaults to no fill if fillColor is omitted (unlike SVG's default black fill)
     if fill_color.is_empty() {
         svg.push_str(r#" fill="none""#);
     } else {
@@ -159,7 +166,6 @@ fn write_svg_path(svg: &mut String, path: &VectorPath) {
         _ => {}
     }
 
-    // Stroke attributes
     let (stroke_color, stroke_hex_alpha) = convert_color(&path.stroke_color);
     if !stroke_color.is_empty() && path.stroke_width > 0.0 {
         write!(svg, r#" stroke="{}""#, stroke_color).unwrap();
@@ -231,11 +237,29 @@ fn build_group_transform(group: &Group) -> Option<String> {
     Some(ops.join(" "))
 }
 
-/// Recursively render a <group> and any nested child <group> elements
-fn write_svg_group(svg: &mut String, group: &Group) {
+/// Recursively render a <group> with optional <clip-path> definitions and nested child <group> elements
+fn write_svg_group(svg: &mut String, defs: &mut String, group: &Group, clip_counter: &mut usize) {
+    // Outer <g> applies the group's coordinate transform so any <clipPath> operates in the group's local space
     match build_group_transform(group) {
         Some(transform) => write!(svg, r#"<g transform="{}">"#, transform).unwrap(),
         None => svg.push_str("<g>"),
+    }
+
+    // Wrap group contents in nested <g clip-path="url(#...)"> elements for each <clip-path>
+    let mut active_clips = 0;
+    for clip in &group.clip_paths {
+        if !clip.path_data.trim().is_empty() {
+            *clip_counter += 1;
+            let clip_id = format!("clip_{}", *clip_counter);
+            write!(
+                defs,
+                r#"<clipPath id="{}"><path d="{}"/></clipPath>"#,
+                clip_id, clip.path_data
+            )
+            .unwrap();
+            write!(svg, r#"<g clip-path="url(#{})">"#, clip_id).unwrap();
+            active_clips += 1;
+        }
     }
 
     for path in &group.paths {
@@ -243,7 +267,11 @@ fn write_svg_group(svg: &mut String, group: &Group) {
     }
 
     for child_group in &group.groups {
-        write_svg_group(svg, child_group);
+        write_svg_group(svg, defs, child_group, clip_counter);
+    }
+
+    for _ in 0..active_clips {
+        svg.push_str("</g>");
     }
 
     svg.push_str("</g>");
@@ -264,6 +292,18 @@ fn convert_file(input_path: &Path, output_path: &Path, size: u32) -> Result<(), 
         ));
     }
 
+    let mut defs = String::new();
+    let mut body = String::new();
+    let mut clip_counter = 0;
+
+    for path in &drawable.paths {
+        write_svg_path(&mut body, path);
+    }
+
+    for group in &drawable.groups {
+        write_svg_group(&mut body, &mut defs, group, &mut clip_counter);
+    }
+
     let mut svg = String::new();
     write!(
         &mut svg,
@@ -272,14 +312,11 @@ fn convert_file(input_path: &Path, output_path: &Path, size: u32) -> Result<(), 
     )
     .unwrap();
 
-    for path in &drawable.paths {
-        write_svg_path(&mut svg, path);
+    if !defs.is_empty() {
+        write!(&mut svg, "<defs>{}</defs>", defs).unwrap();
     }
 
-    for group in &drawable.groups {
-        write_svg_group(&mut svg, group);
-    }
-
+    svg.push_str(&body);
     svg.push_str("</svg>");
 
     if let Some(parent) = output_path.parent() {
