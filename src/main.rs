@@ -34,7 +34,6 @@ struct VectorPath {
     #[serde(rename = "@fillColor", default)]
     fill_color: String,
     #[serde(rename = "@fillType", default)]
-    #[allow(dead_code)]
     fill_type: String,
 }
 
@@ -57,13 +56,55 @@ struct AndroidVectorDrawable {
     groups: Vec<Group>,
 }
 
-/// Convert Android color format (#AARRGGBB) to SVG color format (#RRGGBB)
-fn convert_color(android_color: &str) -> String {
-    if android_color.len() == 9 && android_color.starts_with('#') {
-        format!("#{}", &android_color[3..])
-    } else {
-        android_color.to_string()
+/// Convert Android color format (#AARRGGBB or #ARGB) to SVG (hex_color, optional_opacity)
+fn convert_color(android_color: &str) -> (String, Option<f32>) {
+    let trimmed = android_color.trim();
+
+    if trimmed.starts_with('#') {
+        if trimmed.len() == 9 {
+            // #AARRGGBB -> (#RRGGBB, AA / 255.0)
+            if let Ok(alpha) = u8::from_str_radix(&trimmed[1..3], 16) {
+                let rgb = format!("#{}", &trimmed[3..]);
+                let opacity = (alpha as f32) / 255.0;
+                return (rgb, Some(opacity));
+            }
+        } else if trimmed.len() == 5 {
+            // #ARGB -> (#RGB, A / 15.0)
+            if let Ok(alpha) = u8::from_str_radix(&trimmed[1..2], 16) {
+                let rgb = format!("#{}", &trimmed[2..]);
+                let opacity = (alpha as f32) / 15.0;
+                return (rgb, Some(opacity));
+            }
+        }
     }
+
+    (trimmed.to_string(), None)
+}
+
+/// Render a single VectorPath into an SVG <path> element
+fn write_svg_path(svg: &mut String, path: &VectorPath) {
+    let (fill_color, fill_opacity) = convert_color(&path.fill_color);
+
+    write!(svg, r#"<path d="{}""#, path.path_data).unwrap();
+
+    if !fill_color.is_empty() {
+        write!(svg, r#" fill="{}""#, fill_color).unwrap();
+    }
+
+    if let Some(opacity) = fill_opacity {
+        // Omit redundant fill-opacity="1.0000" for fully opaque colors
+        if (opacity - 1.0).abs() > f32::EPSILON {
+            write!(svg, r#" fill-opacity="{:.4}""#, opacity).unwrap();
+        }
+    }
+
+    match path.fill_type.as_str() {
+        "evenOdd" => svg.push_str(r#" fill-rule="evenodd""#),
+        "nonZero" => svg.push_str(r#" fill-rule="nonzero""#),
+        _ => {}
+    }
+
+    svg.push_str("/>");
 }
 
 fn main() {
@@ -108,25 +149,13 @@ fn main() {
     .unwrap();
 
     for path in &drawable.paths {
-        let fill_color = convert_color(&path.fill_color);
-        write!(
-            &mut svg,
-            r#"<path d="{}" fill="{}"/>"#,
-            path.path_data, fill_color
-        )
-        .unwrap();
+        write_svg_path(&mut svg, path);
     }
 
     for group in &drawable.groups {
         svg.push_str("<g>");
         for path in &group.paths {
-            let fill_color = convert_color(&path.fill_color);
-            write!(
-                &mut svg,
-                r#"<path d="{}" fill="{}"/>"#,
-                path.path_data, fill_color
-            )
-            .unwrap();
+            write_svg_path(&mut svg, path);
         }
         svg.push_str("</g>");
     }
