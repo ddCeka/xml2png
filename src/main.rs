@@ -33,14 +33,36 @@ struct Args {
     positional: Vec<PathBuf>,
 }
 
+fn default_alpha() -> f32 {
+    1.0
+}
+
 #[derive(Debug, Deserialize)]
 struct VectorPath {
     #[serde(rename = "@pathData", default)]
     path_data: String,
+
+    // Fill attributes
     #[serde(rename = "@fillColor", default)]
     fill_color: String,
+    #[serde(rename = "@fillAlpha", default = "default_alpha")]
+    fill_alpha: f32,
     #[serde(rename = "@fillType", default)]
     fill_type: String,
+
+    // Stroke attributes
+    #[serde(rename = "@strokeColor", default)]
+    stroke_color: String,
+    #[serde(rename = "@strokeWidth", default)]
+    stroke_width: f64,
+    #[serde(rename = "@strokeAlpha", default = "default_alpha")]
+    stroke_alpha: f32,
+    #[serde(rename = "@strokeLineCap", default)]
+    stroke_line_cap: String,
+    #[serde(rename = "@strokeLineJoin", default)]
+    stroke_line_join: String,
+    #[serde(rename = "@strokeMiterLimit", default)]
+    stroke_miter_limit: Option<f64>,
 }
 
 fn default_scale() -> f64 {
@@ -105,18 +127,28 @@ fn convert_color(android_color: &str) -> (String, Option<f32>) {
     (trimmed.to_string(), None)
 }
 
-/// Render a single VectorPath into an SVG <path> element
+/// Combine hex alpha channel and explicit alpha attribute (e.g. fillAlpha / strokeAlpha)
+fn combine_opacity(hex_alpha: Option<f32>, attr_alpha: f32) -> Option<f32> {
+    let combined = hex_alpha.unwrap_or(1.0) * attr_alpha.clamp(0.0, 1.0);
+    if (combined - 1.0).abs() > f32::EPSILON {
+        Some(combined)
+    } else {
+        None
+    }
+}
+
+/// Render a single VectorPath into an SVG <path> element with fill and stroke attributes
 fn write_svg_path(svg: &mut String, path: &VectorPath) {
-    let (fill_color, fill_opacity) = convert_color(&path.fill_color);
+    let (fill_color, fill_hex_alpha) = convert_color(&path.fill_color);
 
     write!(svg, r#"<path d="{}""#, path.path_data).unwrap();
 
-    if !fill_color.is_empty() {
+    // Android defaults to no fill if fillColor is omitted (unlike SVG's default black fill)
+    if fill_color.is_empty() {
+        svg.push_str(r#" fill="none""#);
+    } else {
         write!(svg, r#" fill="{}""#, fill_color).unwrap();
-    }
-
-    if let Some(opacity) = fill_opacity {
-        if (opacity - 1.0).abs() > f32::EPSILON {
+        if let Some(opacity) = combine_opacity(fill_hex_alpha, path.fill_alpha) {
             write!(svg, r#" fill-opacity="{:.4}""#, opacity).unwrap();
         }
     }
@@ -125,6 +157,35 @@ fn write_svg_path(svg: &mut String, path: &VectorPath) {
         "evenOdd" => svg.push_str(r#" fill-rule="evenodd""#),
         "nonZero" => svg.push_str(r#" fill-rule="nonzero""#),
         _ => {}
+    }
+
+    // Stroke attributes
+    let (stroke_color, stroke_hex_alpha) = convert_color(&path.stroke_color);
+    if !stroke_color.is_empty() && path.stroke_width > 0.0 {
+        write!(svg, r#" stroke="{}""#, stroke_color).unwrap();
+        write!(svg, r#" stroke-width="{}""#, path.stroke_width).unwrap();
+
+        if let Some(opacity) = combine_opacity(stroke_hex_alpha, path.stroke_alpha) {
+            write!(svg, r#" stroke-opacity="{:.4}""#, opacity).unwrap();
+        }
+
+        match path.stroke_line_cap.as_str() {
+            "butt" | "round" | "square" => {
+                write!(svg, r#" stroke-linecap="{}""#, path.stroke_line_cap).unwrap();
+            }
+            _ => {}
+        }
+
+        match path.stroke_line_join.as_str() {
+            "miter" | "round" | "bevel" => {
+                write!(svg, r#" stroke-linejoin="{}""#, path.stroke_line_join).unwrap();
+            }
+            _ => {}
+        }
+
+        if let Some(miter_limit) = path.stroke_miter_limit {
+            write!(svg, r#" stroke-miterlimit="{}""#, miter_limit).unwrap();
+        }
     }
 
     svg.push_str("/>");
