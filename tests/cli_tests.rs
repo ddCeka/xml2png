@@ -79,11 +79,18 @@ fn test_single_file_conversion_with_custom_size() {
         .output()
         .unwrap();
 
-    assert!(output.status.success(), "stderr: {}", String::from_utf8_lossy(&output.stderr));
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     assert!(png_path.exists());
 
     let png_bytes = fs::read(&png_path).unwrap();
-    assert_eq!(&png_bytes[0..8], &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+    assert_eq!(
+        &png_bytes[0..8],
+        &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]
+    );
 
     // PNG IHDR width and height are big-endian u32 at bytes 16..20 and 20..24
     let width = u32::from_be_bytes(png_bytes[16..20].try_into().unwrap());
@@ -117,7 +124,11 @@ fn test_recursive_batch_directory_conversion() {
         .output()
         .unwrap();
 
-    assert!(output.status.success(), "stderr: {}", String::from_utf8_lossy(&output.stderr));
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     assert!(out_dir.join("a.png").exists());
     assert!(out_dir.join("drawable-anydpi").join("b.png").exists());
 

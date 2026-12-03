@@ -699,8 +699,8 @@ fn write_stroke_style(svg: &mut String, path: &VectorPath) {
 fn build_group_transform(group: &Group) -> Option<String> {
     let has_translate = group.translate_x != 0.0 || group.translate_y != 0.0;
     let has_rotation = group.rotation != 0.0;
-    let has_scale = (group.scale_x - 1.0).abs() > f64::EPSILON
-        || (group.scale_y - 1.0).abs() > f64::EPSILON;
+    let has_scale =
+        (group.scale_x - 1.0).abs() > f64::EPSILON || (group.scale_y - 1.0).abs() > f64::EPSILON;
     let has_pivot = group.pivot_x != 0.0 || group.pivot_y != 0.0;
 
     if !has_translate && !has_rotation && !has_scale {
@@ -770,14 +770,7 @@ fn write_svg_group(
     }
 
     for child_group in &group.groups {
-        write_svg_group(
-            svg,
-            defs,
-            child_group,
-            clip_counter,
-            grad_counter,
-            resolver,
-        );
+        write_svg_group(svg, defs, child_group, clip_counter, grad_counter, resolver);
     }
 
     for _ in 0..active_clips {
@@ -873,7 +866,12 @@ fn convert_file(
     let resolved_tint = resolver.resolve(effective_tint_raw);
     let parsed_tint = parse_hex_rgba(resolved_tint);
 
-    apply_tint_and_alpha(&mut pixmap, parsed_tint, &drawable.tint_mode, drawable.alpha);
+    apply_tint_and_alpha(
+        &mut pixmap,
+        parsed_tint,
+        &drawable.tint_mode,
+        drawable.alpha,
+    );
 
     pixmap
         .save_png(output_path)
@@ -905,9 +903,7 @@ fn collect_xml_files(dir: &Path, recursive: bool, out: &mut Vec<PathBuf>) -> Res
 fn main() {
     let args = Args::parse();
 
-    let input_file = args
-        .input_flag
-        .or_else(|| args.positional.first().cloned());
+    let input_file = args.input_flag.or_else(|| args.positional.first().cloned());
 
     let input_path = match input_file {
         Some(path) if !path.as_os_str().is_empty() => path,
@@ -917,12 +913,13 @@ fn main() {
         }
     };
 
-    let output_arg = args
-        .output_flag
-        .or_else(|| args.positional.get(1).cloned());
+    let output_arg = args.output_flag.or_else(|| args.positional.get(1).cloned());
 
     if !input_path.exists() {
-        println!("Error opening path: '{}' does not exist", input_path.display());
+        println!(
+            "Error opening path: '{}' does not exist",
+            input_path.display()
+        );
         process::exit(22);
     }
 
@@ -969,8 +966,13 @@ fn main() {
     } else {
         let output_path = output_arg.unwrap_or_else(|| input_path.with_extension("png"));
 
-        if let Err(err) = convert_file(&input_path, &output_path, args.size, tint_override, &resolver)
-        {
+        if let Err(err) = convert_file(
+            &input_path,
+            &output_path,
+            args.size,
+            tint_override,
+            &resolver,
+        ) {
             eprintln!("{}", err);
             process::exit(22);
         }
@@ -1070,7 +1072,9 @@ mod tests {
         let svg = drawable_to_svg(&drawable, &ResourceResolver::default());
 
         assert!(svg.contains(r#"viewBox="0 0 24.0 24.0""#));
-        assert!(svg.contains(r#"<defs><clipPath id="clip_1"><path d="M0,0h24v24h-24z"/></clipPath></defs>"#));
+        assert!(svg.contains(
+            r#"<defs><clipPath id="clip_1"><path d="M0,0h24v24h-24z"/></clipPath></defs>"#
+        ));
         assert!(svg.contains(r#"<g transform="translate(12.0000, 10.0000) rotate(90.0000) translate(-10.0000, -10.0000)">"#));
         assert!(svg.contains(r#"<g clip-path="url(#clip_1)">"#));
         assert!(svg.contains(r##"fill="#FF0000""##));
@@ -1121,15 +1125,22 @@ mod tests {
 
         assert!(svg.contains(r#"<linearGradient id="grad_1" gradientUnits="userSpaceOnUse" x1="0.0000" y1="0.0000" x2="108.0000" y2="108.0000" spreadMethod="reflect">"#));
         assert!(svg.contains(r##"<stop offset="0.0000" stop-color="#FF5500"/>"##));
-        assert!(svg.contains(r##"<stop offset="1.0000" stop-color="#0055FF" stop-opacity="0.5020"/>"##));
+        assert!(
+            svg.contains(r##"<stop offset="1.0000" stop-color="#0055FF" stop-opacity="0.5020"/>"##)
+        );
         assert!(svg.contains(r#"fill="url(#grad_1)""#));
 
         assert!(svg.contains(r#"<radialGradient id="grad_2" gradientUnits="userSpaceOnUse" cx="54.0000" cy="54.0000" r="30.0000">"#));
-        assert!(svg.contains(r##"<stop offset="1.0000" stop-color="#FFFFFF" stop-opacity="0.0000"/>"##));
+        assert!(
+            svg.contains(r##"<stop offset="1.0000" stop-color="#FFFFFF" stop-opacity="0.0000"/>"##)
+        );
         assert!(svg.contains(r#"fill="url(#grad_2)""#));
 
         let tree = usvg::Tree::from_str(&svg, &usvg::Options::default());
-        assert!(tree.is_ok(), "Generated gradient SVG should be valid for usvg");
+        assert!(
+            tree.is_ok(),
+            "Generated gradient SVG should be valid for usvg"
+        );
     }
 
     #[test]
@@ -1203,7 +1214,8 @@ mod tests {
     #[test]
     fn test_tint_and_alpha_compositing() {
         let mut pixmap = tiny_skia::Pixmap::new(1, 1).unwrap();
-        pixmap.pixels_mut()[0] = tiny_skia::PremultipliedColorU8::from_rgba(255, 255, 255, 255).unwrap();
+        pixmap.pixels_mut()[0] =
+            tiny_skia::PremultipliedColorU8::from_rgba(255, 255, 255, 255).unwrap();
 
         apply_tint_and_alpha(&mut pixmap, Some((0, 128, 255, 255)), "src_in", 0.5);
 
