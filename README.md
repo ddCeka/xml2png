@@ -1,30 +1,37 @@
 # xml2png
 
-A fast, zero-intermediate-file Rust command-line tool for converting Android Vector Drawable XML files into rasterized PNG images.
+A fast, pure-Rust CLI tool to convert Android Vector Drawable XML files (`.xml`) into high-resolution PNG images (`.png`).
 
 ## Features
 
-- **In-Memory SVG Rendering**: Translates Android Vector Drawable XML directly to SVG in memory and rasterizes it via `resvg` and `tiny-skia` without writing temporary `.svg` files to disk.
-- **Custom Output Resolutions**: Render icons at any square pixel dimension via `--size` (defaults to `512x512`).
-- **Parallel Batch Directory Conversion**: Convert entire directories (and nested subdirectories with `--recursive`) in parallel across all available CPU cores using `rayon`.
-- **Full Color & Alpha Support**: Converts `#AARRGGBB` and `#ARGB` hex colors into RGB plus `fill-opacity` / `stroke-opacity`, combined with `android:fillAlpha` and `android:strokeAlpha`.
-- **Path Fill & Stroke Styling**: Supports `android:fillType` (`evenOdd`, `nonZero`), `android:strokeColor`, `android:strokeWidth`, `android:strokeLineCap`, `android:strokeLineJoin`, and `android:strokeMiterLimit`.
-- **Recursive Group Transforms & Clip Paths**: Preserves nested `<group>` hierarchies, 2D transformations (`translateX`, `translateY`, `scaleX`, `scaleY`, `rotation`, `pivotX`, `pivotY`), and `<clip-path>` masks.
-- **Root Tint & Opacity**: Applies root `<vector>` `android:alpha`, `android:tint`, and `android:tintMode` (`src_in`, `src_atop`, `multiply`, `screen`, `add`) via Porter-Duff pixel compositing, plus a CLI `--tint` override for theme-referenced icons (e.g., `?attr/colorControlNormal`).
+- **In-Memory SVG Rasterization:** Converts Android `<vector>` drawables directly to PNG in memory via `resvg` and `tiny-skia` with zero temporary SVG files on disk.
+- **Automatic `@color/...` Resource Resolution:** Automatically discovers the parent `res/values/` folder to resolve `@color/` tokens (including chained color aliases), with `--res` support for multi-module Android projects (such as Mihon) and `--night` support for `res/values-night/` dark-mode palettes.
+- **Custom Output Resolutions:** Configurable square output dimensions via `-s` / `--size` (defaults to `512x512`).
+- **Linear & Radial Gradients:** Supports `<aapt:attr name="android:fillColor">` and `<aapt:attr name="android:strokeColor">` `<gradient>` definitions, multi-stop `<item>` tags, shorthand `startColor`/`centerColor`/`endColor` attributes, and `tileMode` (`clamp`, `repeat`, `mirror`).
+- **Full Color & Alpha Support:** Translates Android `#AARRGGBB` and `#ARGB` hex values into SVG `fill-opacity` / `stroke-opacity`, multiplied with `android:fillAlpha` and `android:strokeAlpha`.
+- **Winding Rules & Strokes:** Maps `android:fillType` (`evenOdd` / `nonZero`) and complete stroke styling (`strokeColor`, `strokeWidth`, `strokeAlpha`, `strokeLineCap`, `strokeLineJoin`, `strokeMiterLimit`).
+- **Nested `<group>` Transforms & `<clip-path>`:** Recursively preserves group hierarchies, pivot-based transformations (`translateX/Y`, `scaleX/Y`, `rotation`, `pivotX/Y`), and `<clip-path>` masks.
+- **Root `<vector>` Tinting & Opacity:** Applies Android Porter-Duff `android:tintMode` (`src_in`, `src_atop`, `multiply`, `screen`, `add`) and `android:alpha`, plus an optional CLI `--tint` override.
+- **Parallel Batch Conversion:** Converts entire directories (and nested subdirectories with `--recursive`) in parallel across all CPU cores using `rayon`.
 
-## Project Structure
+## Project Layout
 
 ```text
 xml2png/
+├── .github/
+│   └── workflows/
+│       └── ci.yml        # GitHub Actions CI & release workflow
 ├── Cargo.toml
 ├── README.md
-└── src/
-    └── main.rs
+├── src/
+│   └── main.rs           # CLI implementation & unit tests
+└── tests/
+    └── cli_tests.rs      # End-to-end CLI integration tests
 ```
 
-## Installation & Build
+## Installation & Building
 
-Ensure you have the Rust toolchain installed (`rustc` and `cargo`), then build the release binary:
+Ensure you have [Rust and Cargo](https://rustup.rs/) installed, then build the release binary:
 
 ```bash
 cargo build --release
@@ -32,56 +39,99 @@ cargo build --release
 
 The compiled executable will be located at `target/release/xml2png` (or `target/release/xml2png.exe` on Windows).
 
-## Usage
+## CLI Options
 
-### Syntax
+```text
+Usage: xml2png [OPTIONS] [ARGS]...
 
-```bash
-xml2png [OPTIONS] [INPUT] [OUTPUT]
+Arguments:
+  [ARGS]...  Positional arguments: [INPUT] [OUTPUT]
+
+Options:
+      --input <INPUT_FLAG>    Input android vector xml file or directory (flag)
+      --output <OUTPUT_FLAG>  Output png file or directory (flag)
+  -s, --size <SIZE>           Output width and height in pixels [default: 512]
+  -r, --recursive             Recursively search subdirectories when input is a directory
+  -t, --tint <TINT>           Override root tint color (e.g. "#FF0000", "#80FFFFFF", or "@color/primary")
+      --res <RES_DIRS>        Additional Android `res/` directory to load `values/colors.xml` from (can be repeated)
+      --night                 Include `values-night/colors.xml` overrides when resolving `@color/...` references
+  -h, --help                  Print help
 ```
 
-### Options
+## Usage Examples
 
-| Flag | Short | Description | Default |
-| :--- | :--- | :--- | :--- |
-| `--input <PATH>` | | Input Android Vector Drawable `.xml` file or directory | Positional arg 1 |
-| `--output <PATH>` | | Output `.png` file or target directory | `<input>.png` or in-place |
-| `--size <PIXELS>` | `-s` | Output width and height in pixels (must be `>= 1`) | `512` |
-| `--recursive` | `-r` | Recursively search subdirectories when input is a directory | `false` |
-| `--tint <HEX>` | `-t` | Override root tint color (e.g., `"#FFFFFF"` or `"#80FF0000"`) | XML `android:tint` |
-| `--help` | `-h` | Print help information | |
+### Single File Conversion
 
-### Examples
+Convert `ic_launcher.xml` to `ic_launcher.png` at the default `512x512` resolution:
 
-**1. Convert a single file (creates `ic_launcher.png` at 512x512):**
 ```bash
 xml2png ic_launcher.xml
 ```
 
-**2. Convert a single file with custom output path and 1024x1024 resolution:**
+Specify a custom output path and `1024x1024` resolution:
+
 ```bash
-xml2png --input ic_launcher.xml --output ./out/icon_1024.png --size 1024
+xml2png --input ic_launcher.xml --output ./build/icon_1024.png --size 1024
 ```
 
-**3. Apply a custom tint color (useful for Material icons with `?attr/...` tints):**
+### Android Resource Resolution (`@color/...` & Multi-Module Projects)
+
+When converting a file inside a standard Android resource tree, `xml2png` automatically walks up to find `res/values/*.xml`:
+
 ```bash
-xml2png ic_settings.xml --tint "#1A73E8" --size 256
+xml2png app/src/main/res/drawable-anydpi-v26/ic_launcher.xml --size 1024
 ```
 
-**4. Batch-convert all `.xml` files in a directory in-place:**
+Resolve dark-mode colors from `res/values-night/*.xml`:
+
+```bash
+xml2png app/src/main/res/drawable/ic_splash.xml --night
+```
+
+For multi-module projects like **Mihon** where shared color tokens live in separate Gradle modules, pass one or more `--res` directories:
+
+```bash
+xml2png app/src/main/res/drawable-anydpi-v26/ic_launcher.xml \
+  --res app/src/main/res \
+  --res core/common/src/main/res \
+  --res presentation-core/src/main/res \
+  --size 1024
+```
+
+### Applying a Custom Tint Override
+
+Override `android:tint` (useful for Material icons referencing theme attributes like `?attr/colorControlNormal` or named colors):
+
+```bash
+xml2png ic_settings.xml --tint "#FFFFFF" --size 256
+```
+
+### Batch Directory Conversion
+
+Convert all `.xml` vector drawables inside a folder in-place:
+
 ```bash
 xml2png ./res/drawable
 ```
 
-**5. Recursively batch-convert a resource folder into a separate output directory:**
+Recursively convert an entire `res/` directory into a separate output folder at `1024x1024`:
+
 ```bash
-xml2png ./res ./png_export --recursive --size 512
+xml2png ./res ./png_out --recursive --size 1024
+```
+
+## Running Tests
+
+Run the unit and CLI integration test suite with:
+
+```bash
+cargo test
 ```
 
 ## Exit Codes
 
 | Code | Meaning |
 | :--- | :--- |
-| `0` | Conversion completed successfully |
+| `0` | Success |
 | `11` | Missing input file or directory argument |
-| `22` | Input path does not exist, cannot be read, or conversion failed |
+| `22` | Input path does not exist or failed to read/parse/write |
