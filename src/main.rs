@@ -32,6 +32,15 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use svg::{drawable_to_svg, AndroidVectorDrawable};
 use tint::{apply_tint_and_alpha, resolve_tint};
 
+fn fit_transform(tree_width: f32, tree_height: f32, target_size: u32) -> tiny_skia::Transform {
+    let target = target_size as f32;
+    let scale = (target / tree_width).min(target / tree_height);
+    let tx = (target - tree_width * scale) * 0.5;
+    let ty = (target - tree_height * scale) * 0.5;
+
+    tiny_skia::Transform::from_scale(scale, scale).post_translate(tx, ty)
+}
+
 fn convert_file(
     input_path: &Path,
     output_path: &Path,
@@ -71,10 +80,7 @@ fn convert_file(
     let mut pixmap = tiny_skia::Pixmap::new(size, size)
         .ok_or_else(|| format!("Failed to allocate {}x{} pixel buffer", size, size))?;
 
-    let sx = size as f32 / tree.size().width();
-    let sy = size as f32 / tree.size().height();
-    let transform = tiny_skia::Transform::from_scale(sx, sy);
-
+    let transform = fit_transform(tree.size().width(), tree.size().height(), size);
     resvg::render(&tree, transform, &mut pixmap.as_mut());
 
     apply_tint_and_alpha(
@@ -193,5 +199,25 @@ fn main() {
             eprintln!("{}", err);
             process::exit(22);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_aspect_ratio_fit_transform() {
+        let square = fit_transform(24.0, 24.0, 48);
+        assert_eq!(
+            (square.sx, square.sy, square.tx, square.ty),
+            (2.0, 2.0, 0.0, 0.0)
+        );
+
+        let wide = fit_transform(48.0, 24.0, 48);
+        assert_eq!((wide.sx, wide.sy, wide.tx, wide.ty), (1.0, 1.0, 0.0, 12.0));
+
+        let tall = fit_transform(24.0, 48.0, 48);
+        assert_eq!((tall.sx, tall.sy, tall.tx, tall.ty), (1.0, 1.0, 12.0, 0.0));
     }
 }
