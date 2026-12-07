@@ -21,11 +21,11 @@ use std::path::PathBuf;
 #[command(about = "Convert Android Vector Drawable XML file(s) to PNG")]
 pub struct Args {
     /// Input android vector xml file or directory (flag)
-    #[arg(long = "input")]
+    #[arg(long = "input", conflicts_with = "positional")]
     pub input_flag: Option<PathBuf>,
 
     /// Output png file or directory (flag)
-    #[arg(long = "output")]
+    #[arg(long = "output", conflicts_with = "positional")]
     pub output_flag: Option<PathBuf>,
 
     /// Output width and height in pixels
@@ -49,6 +49,6 @@ pub struct Args {
     pub night: bool,
 
     /// Positional arguments: [INPUT] [OUTPUT]
-    #[arg(value_name = "ARGS")]
+    #[arg(value_name = "ARGS", num_args = 0..=2)]
     pub positional: Vec<PathBuf>,
 }
