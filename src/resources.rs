@@ -31,14 +31,14 @@ impl ResourceResolver {
         let mut seen_res_dirs = HashSet::new();
 
         if let Some(detected) = Self::find_res_dir(input_path) {
-            if seen_res_dirs.insert(detected.clone()) {
-                resolver.load_res_dir(&detected, night);
-            }
+            resolver.load_res_dir(&detected, night);
+            seen_res_dirs.insert(detected);
         }
 
         for dir in extra_res_dirs {
-            if dir.is_dir() && seen_res_dirs.insert(dir.clone()) {
+            if dir.is_dir() && !seen_res_dirs.contains(dir) {
                 resolver.load_res_dir(dir, night);
+                seen_res_dirs.insert(dir.clone());
             }
         }
 
@@ -165,7 +165,6 @@ impl ResourceResolver {
         }
     }
 
-    /// Resolve `@color/name` and `@android:color/name` references recursively with cycle protection.
     pub fn resolve<'a>(&'a self, value: &'a str) -> &'a str {
         let mut current = value.trim();
 
@@ -177,12 +176,16 @@ impl ResourceResolver {
             return current;
         }
 
-        let mut visited = HashSet::new();
+        let mut visited = [""; 16];
+        let mut depth = 0;
 
         while let Some(name) = current.strip_prefix("@color/") {
-            if !visited.insert(name) {
+            if depth >= visited.len() || visited[..depth].contains(&name) {
                 break;
             }
+            visited[depth] = name;
+            depth += 1;
+
             match self.colors.get(name) {
                 Some(resolved) => current = resolved.trim(),
                 None => break,

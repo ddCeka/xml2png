@@ -45,8 +45,9 @@ fn convert_file(
     input_path: &Path,
     output_path: &Path,
     size: u32,
-    tint_override: Option<&str>,
+    tint_override: Option<(u8, u8, u8, u8)>,
     resolver: &ResourceResolver,
+    usvg_options: &usvg::Options,
 ) -> Result<(), String> {
     let xml_content = fs::read_to_string(input_path)
         .map_err(|e| format!("Failed to read '{}': {}", input_path.display(), e))?;
@@ -61,20 +62,21 @@ fn convert_file(
         ));
     }
 
-    let effective_tint_raw = tint_override.unwrap_or(drawable.tint.as_str());
-    let parsed_tint = resolve_tint(effective_tint_raw, resolver)?;
+    let parsed_tint = match tint_override {
+        Some(rgba) => Some(rgba),
+        None => resolve_tint(drawable.tint.as_str(), resolver)?,
+    };
 
     let svg = drawable_to_svg(&drawable, resolver);
 
     if let Some(parent) = output_path.parent() {
-        if !parent.as_os_str().is_empty() {
+        if !parent.as_os_str().is_empty() && !parent.exists() {
             fs::create_dir_all(parent)
                 .map_err(|e| format!("Failed to create directory '{}': {}", parent.display(), e))?;
         }
     }
 
-    let options = usvg::Options::default();
-    let tree = usvg::Tree::from_str(&svg, &options)
+    let tree = usvg::Tree::from_str(&svg, usvg_options)
         .map_err(|e| format!("Failed to parse SVG for '{}': {}", input_path.display(), e))?;
 
     let mut pixmap = tiny_skia::Pixmap::new(size, size)
@@ -139,15 +141,20 @@ fn main() {
         process::exit(22);
     }
 
-    let tint_override = args.tint.as_deref();
     let resolver = ResourceResolver::from_paths(&input_path, &args.res_dirs, args.night);
 
-    if let Some(raw_tint) = tint_override {
-        if let Err(err) = resolve_tint(raw_tint, &resolver) {
-            eprintln!("{}", err);
-            process::exit(22);
-        }
-    }
+    let tint_override = match args.tint.as_deref() {
+        Some(raw_tint) => match resolve_tint(raw_tint, &resolver) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                eprintln!("{}", err);
+                process::exit(22);
+            }
+        },
+        None => None,
+    };
+
+    let usvg_options = usvg::Options::default();
 
     if input_path.is_dir() {
         let out_dir = output_arg.unwrap_or_else(|| input_path.clone());
@@ -170,7 +177,14 @@ fn main() {
             let rel_path = xml_path.strip_prefix(&input_path).unwrap_or(xml_path);
             let target_png = out_dir.join(rel_path).with_extension("png");
 
-            match convert_file(xml_path, &target_png, args.size, tint_override, &resolver) {
+            match convert_file(
+                xml_path,
+                &target_png,
+                args.size,
+                tint_override,
+                &resolver,
+                &usvg_options,
+            ) {
                 Ok(()) => {
                     converted.fetch_add(1, Ordering::Relaxed);
                 }
@@ -195,6 +209,7 @@ fn main() {
             args.size,
             tint_override,
             &resolver,
+            &usvg_options,
         ) {
             eprintln!("{}", err);
             process::exit(22);
