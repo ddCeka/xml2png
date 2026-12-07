@@ -1,6 +1,6 @@
 [package]
 name = "xml2png"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 authors = ["ddCeka"]
 description = "Convert Android Vector Drawable XML file(s) to PNG"
