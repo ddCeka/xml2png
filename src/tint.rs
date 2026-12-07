@@ -60,7 +60,7 @@ pub fn resolve_tint(
     }
 
     let resolved = resolver.resolve(trimmed);
-    if resolved.starts_with("@color/") {
+    if resolved.starts_with("@color/") || resolved.starts_with("@android:color/") {
         return Err(format!("Unresolved tint color resource '{}'", trimmed));
     }
 
@@ -195,8 +195,13 @@ mod tests {
             resolve_tint("#FF0000", &resolver),
             Ok(Some((255, 0, 0, 255)))
         );
+        assert_eq!(
+            resolve_tint("@android:color/white", &resolver),
+            Ok(Some((255, 255, 255, 255)))
+        );
         assert!(resolve_tint("not-a-color", &resolver).is_err());
         assert!(resolve_tint("@color/missing", &resolver).is_err());
+        assert!(resolve_tint("@android:color/unknown", &resolver).is_err());
     }
 
     #[test]

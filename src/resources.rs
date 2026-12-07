@@ -137,9 +137,42 @@ impl ResourceResolver {
         }
     }
 
-    /// Resolve `@color/name` references recursively with cycle protection.
+    fn resolve_android_builtin(name: &str) -> Option<&'static str> {
+        match name {
+            "white" => Some("#FFFFFFFF"),
+            "black" => Some("#FF000000"),
+            "transparent" => Some("#00000000"),
+            "darker_gray" => Some("#FFAAAAAA"),
+            "background_dark" => Some("#FF000000"),
+            "background_light" => Some("#FFFFFFFF"),
+            "primary_text_dark" => Some("#FFFFFFFF"),
+            "primary_text_light" => Some("#FF000000"),
+            "secondary_text_dark" => Some("#FFBEBEBE"),
+            "secondary_text_light" => Some("#FF323232"),
+            "tab_indicator_text" => Some("#FF808080"),
+            "widget_edittext_dark" => Some("#FF000000"),
+            "holo_blue_light" => Some("#FF33B5E5"),
+            "holo_blue_dark" => Some("#FF0099CC"),
+            "holo_blue_bright" => Some("#FF00DDFF"),
+            "holo_green_light" => Some("#FF99CC00"),
+            "holo_green_dark" => Some("#FF669900"),
+            "holo_red_light" => Some("#FFFF4444"),
+            "holo_red_dark" => Some("#FFCC0000"),
+            "holo_orange_light" => Some("#FFFFBB33"),
+            "holo_orange_dark" => Some("#FFFF8800"),
+            "holo_purple" => Some("#FFAA66CC"),
+            _ => None,
+        }
+    }
+
+    /// Resolve `@color/name` and `@android:color/name` references recursively with cycle protection.
     pub fn resolve<'a>(&'a self, value: &'a str) -> &'a str {
         let mut current = value.trim();
+
+        if let Some(builtin) = current.strip_prefix("@android:color/") {
+            return Self::resolve_android_builtin(builtin).unwrap_or(current);
+        }
+
         if !current.starts_with("@color/") {
             return current;
         }
@@ -156,6 +189,10 @@ impl ResourceResolver {
             }
         }
 
+        if let Some(builtin) = current.strip_prefix("@android:color/") {
+            return Self::resolve_android_builtin(builtin).unwrap_or(current);
+        }
+
         current
     }
 }
@@ -163,7 +200,25 @@ impl ResourceResolver {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::svg::{drawable_to_svg, AndroidVectorDrawable};
+    use quick_xml::de::from_str;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn test_android_builtin_colors() {
+        let resolver = ResourceResolver::default();
+        assert_eq!(resolver.resolve("@android:color/white"), "#FFFFFFFF");
+        assert_eq!(resolver.resolve("@android:color/black"), "#FF000000");
+        assert_eq!(resolver.resolve("@android:color/transparent"), "#00000000");
+        assert_eq!(
+            resolver.resolve("@android:color/holo_blue_light"),
+            "#FF33B5E5"
+        );
+        assert_eq!(
+            resolver.resolve("@android:color/unknown_color"),
+            "@android:color/unknown_color"
+        );
+    }
 
     #[test]
     fn test_resource_resolution_day_night_and_aliases() {
@@ -186,6 +241,7 @@ mod tests {
             <resources>
                 <color name="md_theme_primary">#6750A4</color>
                 <color name="ic_launcher_background">@color/md_theme_primary</color>
+                <color name="system_white">@android:color/white</color>
             </resources>
             "##,
         )
@@ -201,14 +257,27 @@ mod tests {
         )
         .unwrap();
 
+        let xml = r##"
+        <vector xmlns:android="http://schemas.android.com/apk/res/android"
+            android:viewportWidth="24"
+            android:viewportHeight="24">
+            <path
+                android:pathData="M0,0h24v24h-24z"
+                android:fillColor="@color/ic_launcher_background" />
+        </vector>
+        "##;
         let xml_file = drawable_dir.join("ic_test.xml");
-        fs::write(&xml_file, "<vector/>").unwrap();
+        fs::write(&xml_file, xml).unwrap();
 
         let day_resolver = ResourceResolver::from_paths(&xml_file, &[], false);
         assert_eq!(
             day_resolver.resolve("@color/ic_launcher_background"),
             "#6750A4"
         );
+        assert_eq!(day_resolver.resolve("@color/system_white"), "#FFFFFFFF");
+        let drawable: AndroidVectorDrawable = from_str(xml).unwrap();
+        let day_svg = drawable_to_svg(&drawable, &day_resolver);
+        assert!(day_svg.contains(r##"fill="#6750A4""##));
 
         let night_resolver = ResourceResolver::from_paths(&xml_file, &[], true);
         assert_eq!(
