@@ -14,6 +14,7 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
+use resvg::tiny_skia::Pixmap;
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
@@ -59,6 +60,64 @@ fn test_nonexistent_file_exits_with_code_22() {
 }
 
 #[test]
+fn test_invalid_tint_flag_exits_with_code_22() {
+    let bin = env!("CARGO_BIN_EXE_xml2png");
+    let dir = temp_test_dir("invalid_tint");
+    let xml_path = dir.join("icon.xml");
+    let png_path = dir.join("icon.png");
+
+    fs::write(&xml_path, sample_vector_xml()).unwrap();
+
+    let output = Command::new(bin)
+        .args([
+            xml_path.to_str().unwrap(),
+            png_path.to_str().unwrap(),
+            "--tint",
+            "not-a-color",
+        ])
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(22));
+    assert!(!png_path.exists());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("Invalid tint color"), "stderr: {}", stderr);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_unresolved_tint_resource_exits_with_code_22() {
+    let bin = env!("CARGO_BIN_EXE_xml2png");
+    let dir = temp_test_dir("unresolved_tint");
+    let xml_path = dir.join("icon.xml");
+    let png_path = dir.join("icon.png");
+
+    fs::write(&xml_path, sample_vector_xml()).unwrap();
+
+    let output = Command::new(bin)
+        .args([
+            xml_path.to_str().unwrap(),
+            png_path.to_str().unwrap(),
+            "--tint",
+            "@color/missing_accent",
+        ])
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(22));
+    assert!(!png_path.exists());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("Unresolved tint color resource"),
+        "stderr: {}",
+        stderr
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn test_single_file_conversion_with_custom_size() {
     let bin = env!("CARGO_BIN_EXE_xml2png");
     let dir = temp_test_dir("single");
@@ -97,6 +156,67 @@ fn test_single_file_conversion_with_custom_size() {
     let height = u32::from_be_bytes(png_bytes[20..24].try_into().unwrap());
     assert_eq!(width, 64);
     assert_eq!(height, 64);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_multiply_tint_preserves_transparent_background() {
+    let bin = env!("CARGO_BIN_EXE_xml2png");
+    let dir = temp_test_dir("multiply_tint");
+    let xml_path = dir.join("square.xml");
+    let png_path = dir.join("square.png");
+
+    let xml = r##"<vector xmlns:android="http://schemas.android.com/apk/res/android"
+        android:viewportWidth="4"
+        android:viewportHeight="4"
+        android:tint="#FF8040FF"
+        android:tintMode="multiply">
+        <path
+            android:fillColor="#FFFFFFFF"
+            android:pathData="M0,0h2v2h-2z"/>
+    </vector>"##;
+
+    fs::write(&xml_path, xml).unwrap();
+
+    let output = Command::new(bin)
+        .args([
+            xml_path.to_str().unwrap(),
+            png_path.to_str().unwrap(),
+            "--size",
+            "4",
+        ])
+        .output()
+        .unwrap();
+
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let pixmap = Pixmap::load_png(&png_path).unwrap();
+    let top_left = pixmap.pixel(0, 0).unwrap();
+    assert_eq!(
+        (
+            top_left.red(),
+            top_left.green(),
+            top_left.blue(),
+            top_left.alpha()
+        ),
+        (128, 64, 255, 255)
+    );
+
+    let bottom_right = pixmap.pixel(3, 3).unwrap();
+    assert_eq!(
+        (
+            bottom_right.red(),
+            bottom_right.green(),
+            bottom_right.blue(),
+            bottom_right.alpha()
+        ),
+        (0, 0, 0, 0)
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }
