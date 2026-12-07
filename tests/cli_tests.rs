@@ -161,56 +161,6 @@ fn test_single_file_conversion_with_custom_size() {
 }
 
 #[test]
-fn test_non_square_aspect_ratio_centered_padding() {
-    let bin = env!("CARGO_BIN_EXE_xml2png");
-    let dir = temp_test_dir("aspect_ratio");
-    let xml_path = dir.join("wide.xml");
-    let png_path = dir.join("wide.png");
-
-    let xml = r##"<vector xmlns:android="http://schemas.android.com/apk/res/android"
-        android:viewportWidth="48"
-        android:viewportHeight="24">
-        <path
-            android:fillColor="#FFFF0000"
-            android:pathData="M0,0h48v24h-48z"/>
-    </vector>"##;
-
-    fs::write(&xml_path, xml).unwrap();
-
-    let output = Command::new(bin)
-        .args([
-            xml_path.to_str().unwrap(),
-            png_path.to_str().unwrap(),
-            "--size",
-            "48",
-        ])
-        .output()
-        .unwrap();
-
-    assert!(
-        output.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-
-    let pixmap = Pixmap::load_png(&png_path).unwrap();
-    assert_eq!((pixmap.width(), pixmap.height()), (48, 48));
-
-    // Top and bottom 12px margins should remain transparent
-    assert_eq!(pixmap.pixel(24, 5).unwrap().alpha(), 0);
-    assert_eq!(pixmap.pixel(24, 42).unwrap().alpha(), 0);
-
-    // Centered 48x24 band (y = 12..36) should render opaque red
-    let center = pixmap.pixel(24, 24).unwrap();
-    assert_eq!(
-        (center.red(), center.green(), center.blue(), center.alpha()),
-        (255, 0, 0, 255)
-    );
-
-    let _ = fs::remove_dir_all(&dir);
-}
-
-#[test]
 fn test_multiply_tint_preserves_transparent_background() {
     let bin = env!("CARGO_BIN_EXE_xml2png");
     let dir = temp_test_dir("multiply_tint");
@@ -266,6 +216,174 @@ fn test_multiply_tint_preserves_transparent_background() {
             bottom_right.alpha()
         ),
         (0, 0, 0, 0)
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_non_square_aspect_ratio_centered_padding() {
+    let bin = env!("CARGO_BIN_EXE_xml2png");
+    let dir = temp_test_dir("aspect_ratio");
+    let xml_path = dir.join("wide.xml");
+    let png_path = dir.join("wide.png");
+
+    let xml = r##"<vector xmlns:android="http://schemas.android.com/apk/res/android"
+        android:viewportWidth="48"
+        android:viewportHeight="24">
+        <path
+            android:fillColor="#FFFF0000"
+            android:pathData="M0,0h48v24h-48z"/>
+    </vector>"##;
+
+    fs::write(&xml_path, xml).unwrap();
+
+    let output = Command::new(bin)
+        .args([
+            xml_path.to_str().unwrap(),
+            png_path.to_str().unwrap(),
+            "--size",
+            "48",
+        ])
+        .output()
+        .unwrap();
+
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let pixmap = Pixmap::load_png(&png_path).unwrap();
+    assert_eq!(pixmap.width(), 48);
+    assert_eq!(pixmap.height(), 48);
+
+    // Top and bottom 12-pixel margins should remain transparent
+    let top_margin = pixmap.pixel(24, 6).unwrap();
+    assert_eq!(top_margin.alpha(), 0);
+
+    let bottom_margin = pixmap.pixel(24, 42).unwrap();
+    assert_eq!(bottom_margin.alpha(), 0);
+
+    // Center band (y = 12..36) should be opaque red
+    let center = pixmap.pixel(24, 24).unwrap();
+    assert_eq!(
+        (center.red(), center.green(), center.blue(), center.alpha()),
+        (255, 0, 0, 255)
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_android_builtin_colors_rendering() {
+    let bin = env!("CARGO_BIN_EXE_xml2png");
+    let dir = temp_test_dir("android_builtins");
+    let xml_path = dir.join("builtin.xml");
+    let png_path = dir.join("builtin.png");
+
+    let xml = r##"<vector xmlns:android="http://schemas.android.com/apk/res/android"
+        android:viewportWidth="4"
+        android:viewportHeight="4">
+        <path
+            android:fillColor="@android:color/white"
+            android:pathData="M0,0h2v2h-2z"/>
+        <path
+            android:fillColor="@android:color/transparent"
+            android:pathData="M2,2h2v2h-2z"/>
+    </vector>"##;
+
+    fs::write(&xml_path, xml).unwrap();
+
+    let output = Command::new(bin)
+        .args([
+            xml_path.to_str().unwrap(),
+            png_path.to_str().unwrap(),
+            "--size",
+            "4",
+            "--tint",
+            "@android:color/holo_red_light",
+        ])
+        .output()
+        .unwrap();
+
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let pixmap = Pixmap::load_png(&png_path).unwrap();
+    // @android:color/holo_red_light is #FFFF4444 (255, 68, 68, 255)
+    let top_left = pixmap.pixel(0, 0).unwrap();
+    assert_eq!(
+        (
+            top_left.red(),
+            top_left.green(),
+            top_left.blue(),
+            top_left.alpha()
+        ),
+        (255, 68, 68, 255)
+    );
+
+    let bottom_right = pixmap.pixel(3, 3).unwrap();
+    assert_eq!(bottom_right.alpha(), 0);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_trim_path_renders_partial_stroke() {
+    let bin = env!("CARGO_BIN_EXE_xml2png");
+    let dir = temp_test_dir("trim_path");
+    let xml_path = dir.join("trim.xml");
+    let png_path = dir.join("trim.png");
+
+    let xml = r##"<vector xmlns:android="http://schemas.android.com/apk/res/android"
+        android:viewportWidth="4"
+        android:viewportHeight="4">
+        <path
+            android:strokeColor="#FF00FF00"
+            android:strokeWidth="2"
+            android:trimPathStart="0.25"
+            android:trimPathEnd="0.75"
+            android:trimPathOffset="0.25"
+            android:pathData="M0,2.5L4,2.5"/>
+    </vector>"##;
+
+    fs::write(&xml_path, xml).unwrap();
+
+    let output = Command::new(bin)
+        .args([
+            xml_path.to_str().unwrap(),
+            png_path.to_str().unwrap(),
+            "--size",
+            "4",
+        ])
+        .output()
+        .unwrap();
+
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let pixmap = Pixmap::load_png(&png_path).unwrap();
+    // Shifted interval is [0.5, 1.0], so left half (x = 0) is untrimmed/empty
+    let left_px = pixmap.pixel(0, 2).unwrap();
+    assert_eq!(left_px.alpha(), 0);
+
+    // Right half (x = 3) should have the opaque green stroke
+    let right_px = pixmap.pixel(3, 2).unwrap();
+    assert_eq!(
+        (
+            right_px.red(),
+            right_px.green(),
+            right_px.blue(),
+            right_px.alpha()
+        ),
+        (0, 255, 0, 255)
     );
 
     let _ = fs::remove_dir_all(&dir);
