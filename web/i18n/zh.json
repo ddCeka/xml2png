@@ -1,0 +1,15 @@
+{
+  "title": "XML转PNG转换器",
+  "file_label": "导入 XML 文件",
+  "file_placeholder": "点击选择 XML 文件",
+  "xml_placeholder": "在此处粘贴代码，失去焦点自动预览...",
+  "width_label": "输出宽度 (px)",
+  "height_label": "输出高度 (px)",
+  "color_label": "颜色自定义",
+  "btn_reset": "重置",
+  "btn_render": "渲染预览",
+  "btn_download": "保存 PNG",
+  "error_xml": "XML 解析失败：检查你的标签",
+  "error_invalid": "非合法的 Android Vector 文件",
+  "status_done": "渲染完成"
+}
