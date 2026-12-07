@@ -15,7 +15,7 @@
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 use quick_xml::events::Event;
-use quick_xml::Reader;
+use quick_xml::{Reader, XmlVersion};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -113,11 +113,11 @@ impl ResourceResolver {
 
         loop {
             match reader.read_event() {
-                Ok(Event::Start(ref e)) if e.name().as_ref() == b"color" => {
+                Ok(Event::Start(ref e)) if e.name().as_ref() == "color" => {
                     current_color_name = None;
                     for attr in e.attributes().flatten() {
-                        if attr.key.as_ref() == b"name" {
-                            if let Ok(val) = attr.unescape_value() {
+                        if attr.key.as_ref() == "name" {
+                            if let Ok(val) = attr.normalized_value(XmlVersion::Implicit1_0) {
                                 current_color_name = Some(val.into_owned());
                             }
                         }
@@ -125,12 +125,10 @@ impl ResourceResolver {
                 }
                 Ok(Event::Text(e)) => {
                     if let Some(ref name) = current_color_name {
-                        if let Ok(text) = e.unescape() {
-                            self.colors.insert(name.clone(), text.trim().to_string());
-                        }
+                        self.colors.insert(name.clone(), e.trim().to_string());
                     }
                 }
-                Ok(Event::End(ref e)) if e.name().as_ref() == b"color" => {
+                Ok(Event::End(ref e)) if e.name().as_ref() == "color" => {
                     current_color_name = None;
                 }
                 Ok(Event::Eof) | Err(_) => break,

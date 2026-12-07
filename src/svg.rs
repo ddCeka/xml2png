@@ -76,14 +76,12 @@ pub struct AaptAttr {
 pub struct VectorPath {
     #[serde(rename = "@pathData", default)]
     pub path_data: String,
-
     #[serde(rename = "@fillColor", default)]
     pub fill_color: String,
     #[serde(rename = "@fillAlpha", default = "default_alpha")]
     pub fill_alpha: f32,
     #[serde(rename = "@fillType", default)]
     pub fill_type: String,
-
     #[serde(rename = "@strokeColor", default)]
     pub stroke_color: String,
     #[serde(rename = "@strokeWidth", default)]
@@ -96,7 +94,6 @@ pub struct VectorPath {
     pub stroke_line_join: String,
     #[serde(rename = "@strokeMiterLimit", default)]
     pub stroke_miter_limit: Option<f64>,
-
     #[serde(rename = "attr", default)]
     pub aapt_attrs: Vec<AaptAttr>,
 }

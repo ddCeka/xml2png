@@ -118,7 +118,7 @@ fn main() {
     let input_path = match input_file {
         Some(path) if !path.as_os_str().is_empty() => path,
         _ => {
-            println!("Missing input file or directory name (android xml vector drawable).");
+            eprintln!("Missing input file or directory name (android xml vector drawable).");
             process::exit(11);
         }
     };
@@ -126,7 +126,7 @@ fn main() {
     let output_arg = args.output_flag.or_else(|| args.positional.get(1).cloned());
 
     if !input_path.exists() {
-        println!(
+        eprintln!(
             "Error opening path: '{}' does not exist",
             input_path.display()
         );
