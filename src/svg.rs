@@ -22,7 +22,7 @@ fn default_alpha() -> f32 {
     1.0
 }
 
-fn default_scale() -> f64 {
+fn default_trim_end() -> f64 {
     1.0
 }
 
@@ -76,12 +76,14 @@ pub struct AaptAttr {
 pub struct VectorPath {
     #[serde(rename = "@pathData", default)]
     pub path_data: String,
+
     #[serde(rename = "@fillColor", default)]
     pub fill_color: String,
     #[serde(rename = "@fillAlpha", default = "default_alpha")]
     pub fill_alpha: f32,
     #[serde(rename = "@fillType", default)]
     pub fill_type: String,
+
     #[serde(rename = "@strokeColor", default)]
     pub stroke_color: String,
     #[serde(rename = "@strokeWidth", default)]
@@ -94,6 +96,14 @@ pub struct VectorPath {
     pub stroke_line_join: String,
     #[serde(rename = "@strokeMiterLimit", default)]
     pub stroke_miter_limit: Option<f64>,
+
+    #[serde(rename = "@trimPathStart", default)]
+    pub trim_path_start: f64,
+    #[serde(rename = "@trimPathEnd", default = "default_trim_end")]
+    pub trim_path_end: f64,
+    #[serde(rename = "@trimPathOffset", default)]
+    pub trim_path_offset: f64,
+
     #[serde(rename = "attr", default)]
     pub aapt_attrs: Vec<AaptAttr>,
 }
@@ -102,6 +112,10 @@ pub struct VectorPath {
 pub struct ClipPath {
     #[serde(rename = "@pathData", default)]
     pub path_data: String,
+}
+
+fn default_scale() -> f64 {
+    1.0
 }
 
 #[derive(Debug, Deserialize)]
@@ -259,6 +273,54 @@ fn write_svg_gradient(
     grad_id
 }
 
+/// Map Android's normalized [0, 1] trimPathStart/End/Offset to SVG pathLength="1" stroke-dasharray.
+fn write_trim_path(svg: &mut String, path: &VectorPath) {
+    let raw_start = path.trim_path_start.clamp(0.0, 1.0);
+    let raw_end = path.trim_path_end.clamp(0.0, 1.0);
+    let offset = path.trim_path_offset.rem_euclid(1.0);
+
+    let is_default = raw_start.abs() <= f64::EPSILON
+        && (raw_end - 1.0).abs() <= f64::EPSILON
+        && offset.abs() <= f64::EPSILON;
+    if is_default {
+        return;
+    }
+
+    svg.push_str(r#" pathLength="1""#);
+
+    let span = raw_end - raw_start;
+    if span <= f64::EPSILON {
+        svg.push_str(r#" stroke-dasharray="0 1""#);
+        return;
+    }
+
+    if (span - 1.0).abs() <= f64::EPSILON {
+        return;
+    }
+
+    let start = (raw_start + offset).rem_euclid(1.0);
+    let end = (raw_end + offset).rem_euclid(1.0);
+
+    if start < end {
+        let visible = end - start;
+        write!(
+            svg,
+            r#" stroke-dasharray="0 {:.6} {:.6} 1""#,
+            start, visible
+        )
+        .unwrap();
+    } else {
+        let gap = start - end;
+        let tail = 1.0 - start;
+        write!(
+            svg,
+            r#" stroke-dasharray="{:.6} {:.6} {:.6} 1""#,
+            end, gap, tail
+        )
+        .unwrap();
+    }
+}
+
 fn write_svg_path(
     svg: &mut String,
     defs: &mut String,
@@ -315,6 +377,7 @@ fn write_svg_path(
                 write!(svg, r#" stroke-opacity="{:.4}""#, opacity).unwrap();
             }
             write_stroke_style(svg, path);
+            write_trim_path(svg, path);
         } else {
             let resolved_stroke = resolver.resolve(&path.stroke_color);
             let (stroke_color, stroke_hex_alpha) = convert_color(resolved_stroke);
@@ -325,6 +388,7 @@ fn write_svg_path(
                     write!(svg, r#" stroke-opacity="{:.4}""#, opacity).unwrap();
                 }
                 write_stroke_style(svg, path);
+                write_trim_path(svg, path);
             }
         }
     }
@@ -365,7 +429,6 @@ pub fn build_group_transform(group: &Group) -> Option<String> {
     }
 
     let mut ops = Vec::new();
-
     if has_translate || has_pivot {
         ops.push(format!(
             "translate({:.4}, {:.4})",
@@ -373,15 +436,12 @@ pub fn build_group_transform(group: &Group) -> Option<String> {
             group.translate_y + group.pivot_y
         ));
     }
-
     if has_rotation {
         ops.push(format!("rotate({:.4})", group.rotation));
     }
-
     if has_scale {
         ops.push(format!("scale({:.4}, {:.4})", group.scale_x, group.scale_y));
     }
-
     if has_pivot {
         ops.push(format!(
             "translate({:.4}, {:.4})",
@@ -628,5 +688,31 @@ mod tests {
             tree.is_ok(),
             "Generated gradient SVG should be valid for usvg"
         );
+    }
+
+    #[test]
+    fn test_trim_path_rendering() {
+        let xml = r##"
+        <vector xmlns:android="http://schemas.android.com/apk/res/android"
+            android:viewportWidth="24"
+            android:viewportHeight="24">
+            <path
+                android:pathData="M0,12L24,12"
+                android:strokeColor="#FF0000"
+                android:strokeWidth="2"
+                android:trimPathStart="0.25"
+                android:trimPathEnd="0.75"
+                android:trimPathOffset="0.5" />
+        </vector>
+        "##;
+
+        let drawable: AndroidVectorDrawable = from_str(xml).expect("Trim XML should parse");
+        let svg = drawable_to_svg(&drawable, &ResourceResolver::default());
+
+        assert!(svg.contains(r#"pathLength="1""#));
+        assert!(svg.contains(r#"stroke-dasharray="0.250000 0.500000 0.250000 1""#));
+
+        let tree = usvg::Tree::from_str(&svg, &usvg::Options::default());
+        assert!(tree.is_ok(), "Trimmed SVG should parse cleanly in usvg");
     }
 }
