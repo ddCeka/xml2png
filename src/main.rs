@@ -64,14 +64,12 @@ struct Args {
     positional: Vec<PathBuf>,
 }
 
-/// Stores named Android color resources parsed from `res/values*/colors.xml`
 #[derive(Debug, Default, Clone)]
 struct ResourceResolver {
     colors: HashMap<String, String>,
 }
 
 impl ResourceResolver {
-    /// Auto-discover `res/` directories from the input path + explicit `--res` flags
     fn from_paths(input_path: &Path, extra_res_dirs: &[PathBuf], night: bool) -> Self {
         let mut resolver = Self::default();
         let mut seen_res_dirs = HashSet::new();
@@ -91,7 +89,6 @@ impl ResourceResolver {
         resolver
     }
 
-    /// Walk up ancestor directories to find an Android `res` folder containing `values*`
     fn find_res_dir(start: &Path) -> Option<PathBuf> {
         let mut current = if start.is_file() {
             start.parent()?.to_path_buf()
@@ -114,7 +111,6 @@ impl ResourceResolver {
         None
     }
 
-    /// Load `values/*.xml` and optionally overlay `values-night/*.xml`
     fn load_res_dir(&mut self, res_dir: &Path, night: bool) {
         let values_dir = res_dir.join("values");
         if values_dir.is_dir() {
@@ -129,7 +125,6 @@ impl ResourceResolver {
         }
     }
 
-    /// Parse all `<color name="...">value</color>` elements in XML files inside a values directory
     fn load_values_folder(&mut self, folder: &Path) {
         let Ok(entries) = fs::read_dir(folder) else {
             return;
@@ -188,9 +183,13 @@ impl ResourceResolver {
         }
     }
 
-    /// Resolve `@color/name` references recursively with cycle protection
+    /// Resolve `@color/name` references recursively with cycle protection.
     fn resolve<'a>(&'a self, value: &'a str) -> &'a str {
         let mut current = value.trim();
+        if !current.starts_with("@color/") {
+            return current;
+        }
+
         let mut visited = HashSet::new();
 
         while let Some(name) = current.strip_prefix("@color/") {
@@ -262,7 +261,6 @@ struct VectorPath {
     #[serde(rename = "@pathData", default)]
     path_data: String,
 
-    // Fill attributes
     #[serde(rename = "@fillColor", default)]
     fill_color: String,
     #[serde(rename = "@fillAlpha", default = "default_alpha")]
@@ -270,7 +268,6 @@ struct VectorPath {
     #[serde(rename = "@fillType", default)]
     fill_type: String,
 
-    // Stroke attributes
     #[serde(rename = "@strokeColor", default)]
     stroke_color: String,
     #[serde(rename = "@strokeWidth", default)]
@@ -284,7 +281,6 @@ struct VectorPath {
     #[serde(rename = "@strokeMiterLimit", default)]
     stroke_miter_limit: Option<f64>,
 
-    // Nested <aapt:attr> elements (e.g. gradient fillColor / strokeColor)
     #[serde(rename = "attr", default)]
     aapt_attrs: Vec<AaptAttr>,
 }
@@ -342,7 +338,7 @@ struct AndroidVectorDrawable {
     groups: Vec<Group>,
 }
 
-/// Convert Android color format (#AARRGGBB or #ARGB) to SVG (hex_color, optional_opacity)
+/// Convert Android color format (#AARRGGBB or #ARGB) to SVG (hex_color, optional_opacity).
 fn convert_color(android_color: &str) -> (String, Option<f32>) {
     let trimmed = android_color.trim();
 
@@ -365,7 +361,6 @@ fn convert_color(android_color: &str) -> (String, Option<f32>) {
     (trimmed.to_string(), None)
 }
 
-/// Parse an Android/SVG hex color string (#RGB, #ARGB, #RRGGBB, #AARRGGBB) into RGBA bytes
 fn parse_hex_rgba(color: &str) -> Option<(u8, u8, u8, u8)> {
     let hex = color.trim().strip_prefix('#')?;
     match hex.len() {
@@ -399,7 +394,7 @@ fn parse_hex_rgba(color: &str) -> Option<(u8, u8, u8, u8)> {
     }
 }
 
-/// Apply Android's Porter-Duff tint modes and root alpha directly to the rendered premultiplied pixmap
+/// Apply Android's Porter-Duff tint modes and root alpha directly to the premultiplied pixmap.
 fn apply_tint_and_alpha(
     pixmap: &mut tiny_skia::Pixmap,
     tint: Option<(u8, u8, u8, u8)>,
@@ -454,15 +449,11 @@ fn apply_tint_and_alpha(
                     }
                 }
                 "multiply" => {
-                    out_a = sa * da + sa * (1.0 - da) + da * (1.0 - sa);
-                    if out_a > 0.0 {
-                        let pr = sr * sa * dr * da + sr * sa * (1.0 - da) + dr * da * (1.0 - sa);
-                        let pg = sg * sa * dg * da + sg * sa * (1.0 - da) + dg * da * (1.0 - sa);
-                        let pb = sb * sa * db * da + sb * sa * (1.0 - da) + db * da * (1.0 - sa);
-                        dr = pr / out_a;
-                        dg = pg / out_a;
-                        db = pb / out_a;
-                    }
+                    // Android PorterDuff.Mode.MULTIPLY: [Sa * Da, Sc * Dc]
+                    out_a = sa * da;
+                    dr = sr * dr;
+                    dg = sg * dg;
+                    db = sb * db;
                 }
                 "screen" => {
                     out_a = sa + da - sa * da;
@@ -508,7 +499,6 @@ fn apply_tint_and_alpha(
     }
 }
 
-/// Combine hex alpha channel and explicit alpha attribute (e.g. fillAlpha / strokeAlpha)
 fn combine_opacity(hex_alpha: Option<f32>, attr_alpha: f32) -> Option<f32> {
     let combined = hex_alpha.unwrap_or(1.0) * attr_alpha.clamp(0.0, 1.0);
     if (combined - 1.0).abs() > f32::EPSILON {
@@ -518,7 +508,6 @@ fn combine_opacity(hex_alpha: Option<f32>, attr_alpha: f32) -> Option<f32> {
     }
 }
 
-/// Write a single SVG gradient `<stop>` element
 fn write_gradient_stop(defs: &mut String, offset: f64, color: &str, resolver: &ResourceResolver) {
     let resolved = resolver.resolve(color);
     let (stop_color, stop_opacity) = convert_color(resolved);
@@ -543,7 +532,6 @@ fn write_gradient_stop(defs: &mut String, offset: f64, color: &str, resolver: &R
     defs.push_str("/>");
 }
 
-/// Emit an SVG `<linearGradient>` or `<radialGradient>` into `<defs>` and return its `id`
 fn write_svg_gradient(
     defs: &mut String,
     gradient: &Gradient,
@@ -600,7 +588,6 @@ fn write_svg_gradient(
     grad_id
 }
 
-/// Render a single VectorPath into an SVG <path> element with fill, stroke, and gradient support
 fn write_svg_path(
     svg: &mut String,
     defs: &mut String,
@@ -622,7 +609,7 @@ fn write_svg_path(
 
     write!(svg, r#"<path d="{}""#, path.path_data).unwrap();
 
-    // Fill (gradient takes precedence over solid fillColor if present)
+    // <aapt:attr> gradients take precedence over solid fillColor/strokeColor attributes.
     if let Some(grad) = fill_gradient {
         let grad_id = write_svg_gradient(defs, grad, grad_counter, resolver);
         write!(svg, r#" fill="url(#{})""#, grad_id).unwrap();
@@ -648,7 +635,6 @@ fn write_svg_path(
         _ => {}
     }
 
-    // Stroke (gradient or solid strokeColor)
     if path.stroke_width > 0.0 {
         if let Some(grad) = stroke_gradient {
             let grad_id = write_svg_gradient(defs, grad, grad_counter, resolver);
@@ -695,7 +681,7 @@ fn write_stroke_style(svg: &mut String, path: &VectorPath) {
     }
 }
 
-/// Build an SVG transform attribute string following Android's transform order
+/// Build an SVG transform attribute following Android's pivot -> scale -> rotate -> translate order.
 fn build_group_transform(group: &Group) -> Option<String> {
     let has_translate = group.translate_x != 0.0 || group.translate_y != 0.0;
     let has_rotation = group.rotation != 0.0;
@@ -735,7 +721,6 @@ fn build_group_transform(group: &Group) -> Option<String> {
     Some(ops.join(" "))
 }
 
-/// Recursively render a <group> with optional <clip-path> definitions and nested child <group> elements
 fn write_svg_group(
     svg: &mut String,
     defs: &mut String,
@@ -780,7 +765,6 @@ fn write_svg_group(
     svg.push_str("</g>");
 }
 
-/// Convert a parsed `AndroidVectorDrawable` into an SVG string
 fn drawable_to_svg(drawable: &AndroidVectorDrawable, resolver: &ResourceResolver) -> String {
     let mut defs = String::new();
     let mut body = String::new();
@@ -819,7 +803,25 @@ fn drawable_to_svg(drawable: &AndroidVectorDrawable, resolver: &ResourceResolver
     svg
 }
 
-/// Convert a single XML file to a PNG file, returning an error message on failure
+fn resolve_tint(
+    raw_tint: &str,
+    resolver: &ResourceResolver,
+) -> Result<Option<(u8, u8, u8, u8)>, String> {
+    let trimmed = raw_tint.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+
+    let resolved = resolver.resolve(trimmed);
+    if resolved.starts_with("@color/") {
+        return Err(format!("Unresolved tint color resource '{}'", trimmed));
+    }
+
+    parse_hex_rgba(resolved)
+        .map(Some)
+        .ok_or_else(|| format!("Invalid tint color '{}'", trimmed))
+}
+
 fn convert_file(
     input_path: &Path,
     output_path: &Path,
@@ -839,6 +841,9 @@ fn convert_file(
             input_path.display()
         ));
     }
+
+    let effective_tint_raw = tint_override.unwrap_or(drawable.tint.as_str());
+    let parsed_tint = resolve_tint(effective_tint_raw, resolver)?;
 
     let svg = drawable_to_svg(&drawable, resolver);
 
@@ -862,10 +867,6 @@ fn convert_file(
 
     resvg::render(&tree, transform, &mut pixmap.as_mut());
 
-    let effective_tint_raw = tint_override.unwrap_or(drawable.tint.as_str());
-    let resolved_tint = resolver.resolve(effective_tint_raw);
-    let parsed_tint = parse_hex_rgba(resolved_tint);
-
     apply_tint_and_alpha(
         &mut pixmap,
         parsed_tint,
@@ -878,7 +879,6 @@ fn convert_file(
         .map_err(|e| format!("Failed to save '{}': {}", output_path.display(), e))
 }
 
-/// Collect all `.xml` files inside a directory (optionally recursively)
 fn collect_xml_files(dir: &Path, recursive: bool, out: &mut Vec<PathBuf>) -> Result<(), String> {
     let entries = fs::read_dir(dir)
         .map_err(|e| format!("Failed to read directory '{}': {}", dir.display(), e))?;
@@ -925,6 +925,13 @@ fn main() {
 
     let tint_override = args.tint.as_deref();
     let resolver = ResourceResolver::from_paths(&input_path, &args.res_dirs, args.night);
+
+    if let Some(raw_tint) = tint_override {
+        if let Err(err) = resolve_tint(raw_tint, &resolver) {
+            eprintln!("{}", err);
+            process::exit(22);
+        }
+    }
 
     if input_path.is_dir() {
         let out_dir = output_arg.unwrap_or_else(|| input_path.clone());
@@ -1009,6 +1016,18 @@ mod tests {
         assert_eq!(parse_hex_rgba("#112233"), Some((0x11, 0x22, 0x33, 255)));
         assert_eq!(parse_hex_rgba("#80112233"), Some((0x11, 0x22, 0x33, 0x80)));
         assert_eq!(parse_hex_rgba("?attr/colorControlNormal"), None);
+    }
+
+    #[test]
+    fn test_resolve_tint_validation() {
+        let resolver = ResourceResolver::default();
+        assert_eq!(resolve_tint("", &resolver), Ok(None));
+        assert_eq!(
+            resolve_tint("#FF0000", &resolver),
+            Ok(Some((255, 0, 0, 255)))
+        );
+        assert!(resolve_tint("not-a-color", &resolver).is_err());
+        assert!(resolve_tint("@color/missing", &resolver).is_err());
     }
 
     #[test]
@@ -1191,7 +1210,6 @@ mod tests {
         let xml_file = drawable_dir.join("ic_test.xml");
         fs::write(&xml_file, xml).unwrap();
 
-        // Day mode auto-discovery
         let day_resolver = ResourceResolver::from_paths(&xml_file, &[], false);
         assert_eq!(
             day_resolver.resolve("@color/ic_launcher_background"),
@@ -1201,7 +1219,6 @@ mod tests {
         let day_svg = drawable_to_svg(&drawable, &day_resolver);
         assert!(day_svg.contains(r##"fill="#6750A4""##));
 
-        // Night mode auto-discovery
         let night_resolver = ResourceResolver::from_paths(&xml_file, &[], true);
         assert_eq!(
             night_resolver.resolve("@color/ic_launcher_background"),
@@ -1224,5 +1241,28 @@ mod tests {
         assert_eq!(px.red(), 0);
         assert_eq!(px.green(), 64);
         assert_eq!(px.blue(), 128);
+    }
+
+    #[test]
+    fn test_multiply_tint_preserves_transparency() {
+        let mut pixmap = tiny_skia::Pixmap::new(2, 1).unwrap();
+        // Opaque white pixel + fully transparent pixel
+        pixmap.pixels_mut()[0] =
+            tiny_skia::PremultipliedColorU8::from_rgba(255, 255, 255, 255).unwrap();
+        pixmap.pixels_mut()[1] = tiny_skia::PremultipliedColorU8::from_rgba(0, 0, 0, 0).unwrap();
+
+        apply_tint_and_alpha(&mut pixmap, Some((128, 64, 255, 255)), "multiply", 1.0);
+
+        let px0 = pixmap.pixels()[0];
+        assert_eq!(
+            (px0.red(), px0.green(), px0.blue(), px0.alpha()),
+            (128, 64, 255, 255)
+        );
+
+        let px1 = pixmap.pixels()[1];
+        assert_eq!(
+            (px1.red(), px1.green(), px1.blue(), px1.alpha()),
+            (0, 0, 0, 0)
+        );
     }
 }
