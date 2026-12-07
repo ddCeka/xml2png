@@ -1,0 +1,257 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>Android Vector Converter</title>
+    <style>
+        :root {
+            --bg: linear-gradient(135deg, #f5f7fa 0%, #c3cfe2 100%);
+            --card-bg: rgba(255, 255, 255, 0.75);
+            --text-main: #333;
+            --accent: #6200ee;
+            --accent-glow: rgba(98, 0, 238, 0.4);
+            --border: rgba(0, 0, 0, 0.1);
+            --input-bg: rgba(255, 255, 255, 0.8);
+        }
+        @media (prefers-color-scheme: dark) {
+            :root {
+                --bg: linear-gradient(135deg, #0f2027 0%, #203a43 50%, #2c5364 100%);
+                --card-bg: rgba(30, 30, 30, 0.85);
+                --text-main: #eee;
+                --accent: #00f2fe;
+                --accent-glow: rgba(0, 242, 254, 0.4);
+                --border: rgba(255, 255, 255, 0.1);
+                --input-bg: rgba(255, 255, 255, 0.05);
+            }
+        }
+        * { -webkit-tap-highlight-color: transparent; outline: none; }
+        body {
+            margin: 0; padding: 15px; font-family: system-ui, -apple-system, sans-serif;
+            background: var(--bg); background-attachment: fixed;
+            min-height: 100vh; display: flex; flex-direction: column; align-items: center;
+            color: var(--text-main); transition: background 0.3s;
+        }
+        .glass-card {
+            background: var(--card-bg); backdrop-filter: blur(20px); -webkit-backdrop-filter: blur(20px);
+            border: 1px solid var(--border); border-radius: 28px; padding: 24px;
+            width: 100%; max-width: 600px; box-shadow: 0 10px 30px rgba(0,0,0,0.1); box-sizing: border-box;
+        }
+        button, input, textarea, .file-upload-wrapper { transition: all 0.25s cubic-bezier(0.4, 0, 0.2, 1); }
+        button:focus-visible, input:focus, textarea:focus, .file-upload-wrapper:focus-within {
+            box-shadow: 0 0 0 3px var(--accent-glow) !important;
+            border-color: var(--accent) !important;
+        }
+        button:active { transform: scale(0.97); filter: brightness(0.9); }
+        .form-group { margin-bottom: 15px; }
+        label.group-label { display: block; font-size: 13px; margin-bottom: 8px; color: var(--accent); font-weight: bold; }
+        .file-upload-wrapper {
+            position: relative; width: 100%; height: 90px;
+            border: 2px dashed var(--border); border-radius: 18px;
+            display: flex; align-items: center; justify-content: center;
+            background: var(--input-bg); overflow: hidden;
+        }
+        .file-upload-wrapper input[type="file"] { position: absolute; left: 0; top: 0; width: 100%; height: 100%; opacity: 0; cursor: pointer; z-index: 10; }
+        .file-upload-text { pointer-events: none; font-size: 14px; opacity: 0.7; text-align: center; padding: 0 15px; }
+        textarea {
+            width: 100%; height: 110px; background: var(--input-bg); border: 1px solid var(--border);
+            border-radius: 14px; color: var(--text-main); padding: 12px; font-family: monospace;
+            font-size: 12px; resize: none; box-sizing: border-box; margin-top: 12px;
+        }
+        .res-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+        input[type="number"], .text-input { width: 100%; padding: 12px; background: var(--input-bg); border: 1px solid var(--border); border-radius: 12px; color: var(--text-main); box-sizing: border-box; }
+        .color-row { display: grid; grid-template-columns: 40px 1fr 60px 50px; align-items: center; gap: 10px; padding: 10px; border-bottom: 1px solid var(--border); }
+        .color-row input[type="color"] { border: none; width: 32px; height: 32px; background: none; cursor: pointer; }
+        .btn-group { display: grid; grid-template-columns: 1fr 2fr; gap: 12px; margin-top: 20px; }
+        button { padding: 15px; border: none; border-radius: 14px; font-weight: bold; cursor: pointer; }
+        .btn-primary { background: var(--accent); color: #fff; }
+        .btn-clear { background: rgba(128, 128, 128, 0.15); color: var(--text-main); }
+        #downloadBtn { grid-column: span 2; background: #00c853; color: white; display: none; }
+        canvas {
+            max-width: 100%; border-radius: 12px; margin-top: 20px;
+            background-color: #999;
+            background-image: conic-gradient(#777 0.25turn, #999 0.25turn 0.5turn, #777 0.5turn 0.75turn, #999 0.75turn);
+            background-size: 16px 16px;
+        }
+        #toast { position: fixed; bottom: 30px; background: #ff5252; color: white; padding: 12px 24px; border-radius: 50px; display: none; z-index: 1000; }
+        #hiddenLangBtn { display: none; }
+    </style>
+</head>
+<body>
+
+<div class="glass-card">
+    <h2 data-i18n="title">Android Vector Converter</h2>
+    <input type="file" id="hiddenLangBtn" accept=".json">
+
+    <div class="form-group">
+        <label class="group-label" data-i18n="file_label">Import XML File</label>
+        <div class="file-upload-wrapper">
+            <input type="file" id="fileInput" accept=".xml,text/xml,application/xml">
+            <span class="file-upload-text" id="fileNameDisplay" data-i18n="file_placeholder">Click to select XML file</span>
+        </div>
+        <textarea id="xmlInput" data-i18n-placeholder="xml_placeholder" placeholder="Paste code here, blur to preview..."></textarea>
+    </div>
+
+    <div class="res-grid">
+        <div class="form-group">
+            <label class="group-label" data-i18n="width_label">Output Width (px)</label>
+            <input type="number" id="outW">
+        </div>
+        <div class="form-group">
+            <label class="group-label" data-i18n="height_label">Output Height (px)</label>
+            <input type="number" id="outH">
+        </div>
+    </div>
+
+    <div id="colorEditor" style="display:none; margin-top:15px;">
+        <label class="group-label" data-i18n="color_label">Color Customization</label>
+        <div id="colorList" style="background:rgba(128,128,128,0.1); border-radius:12px;"></div>
+    </div>
+
+    <div class="btn-group">
+        <button class="btn-clear" onclick="location.reload()" data-i18n="btn_reset">Reset</button>
+        <button class="btn-primary" onclick="processRender()" data-i18n="btn_render">Render Preview</button>
+        <button id="downloadBtn" onclick="downloadPng()" data-i18n="btn_download">Save PNG</button>
+    </div>
+
+    <div id="previewContainer" style="text-align:center;">
+        <canvas id="canvas"></canvas>
+    </div>
+</div>
+
+<div id="toast"></div>
+
+<script>
+    const el = id => document.getElementById(id);
+    const canvas = el('canvas'), ctx = canvas.getContext('2d');
+    let colorMap = {};
+
+    el('fileInput').onchange = (e) => {
+        const file = e.target.files[0];
+        if(!file) return;
+        el('fileNameDisplay').innerText = `📄 ${file.name}`;
+        const reader = new FileReader();
+        reader.onload = (ev) => {
+            const content = ev.target.result;
+            if (content.includes('<vector')) {
+                el('xmlInput').value = content;
+                if(analyzeColors(content)) processRender();
+            } else { showToast("error_invalid"); }
+        };
+        reader.readAsText(file);
+    };
+
+    function parseAndroidColor(colorStr) {
+        if (!colorStr || !colorStr.startsWith('#')) return { color: '#000000', alpha: 1.0 };
+        if (colorStr.length === 9) {
+            const alpha = parseInt(colorStr.substring(1, 3), 16) / 255;
+            const color = '#' + colorStr.substring(3);
+            return { color, alpha };
+        }
+        if (colorStr.length === 7) {
+            return { color: colorStr, alpha: 1.0 };
+        }
+        return { color: '#000000', alpha: 1.0 };
+    }
+
+    function analyzeColors(xml) {
+        try {
+            const parser = new DOMParser();
+            const doc = parser.parseFromString(xml, "text/xml");
+            const paths = doc.getElementsByTagName('path');
+            const colors = new Set();
+            for(let p of paths) {
+                const c = p.getAttribute('android:fillColor');
+                if(c) colors.add(c);
+            }
+            const colorList = el('colorList'); colorList.innerHTML = ''; colorMap = {};
+            colors.forEach(origin => {
+                const parsed = parseAndroidColor(origin);
+                colorMap[origin] = parsed;
+                const row = document.createElement('div'); row.className = 'color-row';
+                row.innerHTML = `<input type="color" value="${parsed.color}" oninput="this.nextElementSibling.value=this.value;sync('${origin}')">
+                                 <input type="text" class="text-input" value="${parsed.color}" onblur="sync('${origin}')" style="font-size:11px">
+                                 <input type="text" class="text-input" value="${parsed.alpha.toFixed(2)}" onblur="sync('${origin}')" style="font-size:11px">
+                                 <span style="font-size:9px;opacity:0.4;overflow:hidden">${origin}</span>`;
+                colorList.appendChild(row);
+            });
+            el('colorEditor').style.display = colors.size ? 'block' : 'none';
+            return true;
+        } catch (e) { return false; }
+    }
+
+    function sync(origin) {
+        const row = Array.from(el('colorList').children).find(r => r.lastChild.innerText === origin);
+        if(!row) return;
+        colorMap[origin].color = row.children[1].value;
+        colorMap[origin].alpha = parseFloat(row.children[2].value) || 1.0;
+        processRender();
+    }
+
+    function processRender() {
+        const xml = el('xmlInput').value;
+        if(!xml) return;
+        const parser = new DOMParser();
+        const doc = parser.parseFromString(xml, "text/xml");
+        const vector = doc.getElementsByTagName('vector')[0];
+        if(!vector) { showToast("error_xml"); return; }
+
+        const outW = parseInt(el('outW').value) || 2048, outH = parseInt(el('outH').value) || 2048;
+        const vW = parseFloat(vector.getAttribute('android:viewportWidth')), vH = parseFloat(vector.getAttribute('android:viewportHeight'));
+        canvas.width = outW; canvas.height = outH;
+        const sX = outW/vW, sY = outH/vH;
+
+        ctx.clearRect(0,0,outW,outH);
+        const draw = (node) => {
+            ctx.save();
+            if(node.tagName === 'group') {
+                const tx = parseFloat(node.getAttribute('android:translateX')||0), ty = parseFloat(node.getAttribute('android:translateY')||0);
+                const px = parseFloat(node.getAttribute('android:pivotX')||0), py = parseFloat(node.getAttribute('android:pivotY')||0);
+                const rot = parseFloat(node.getAttribute('android:rotation')||0);
+                const sx = parseFloat(node.getAttribute('android:scaleX')||1), sy = parseFloat(node.getAttribute('android:scaleY')||1);
+                ctx.translate((tx + px) * sX, (ty + py) * sY);
+                ctx.rotate(rot * Math.PI / 180);
+                ctx.scale(sx, sy);
+                ctx.translate(-px * sX, -py * sY);
+            }
+            if(node.tagName === 'path') {
+                const fill = node.getAttribute('android:fillColor');
+                const pathAlpha = parseFloat(node.getAttribute('android:fillAlpha') || 1.0);
+                
+                // --- Core Repair: Read android:fillType property ---
+                const fillTypeAttr = node.getAttribute('android:fillType') || 'nonZero';
+                // Android's 'evenOdd' corresponds to Canvas' 'evenodd'
+                const canvasFillType = fillTypeAttr.toLowerCase() === 'evenodd' ? 'evenodd' : 'nonzero';
+
+                const override = colorMap[fill] || parseAndroidColor(fill);
+                
+                ctx.save(); 
+                ctx.scale(sX, sY); 
+                ctx.fillStyle = override.color; 
+                ctx.globalAlpha = override.alpha * pathAlpha;
+                
+                // Pass the specified fill rule to ctx.fill()
+                ctx.fill(new Path2D(node.getAttribute('android:pathData')), canvasFillType); 
+                ctx.restore();
+            }
+            node.childNodes.forEach(c => { if(c.nodeType === 1) draw(c); });
+            ctx.restore();
+        };
+        vector.childNodes.forEach(n => { if(n.nodeType === 1) draw(n); });
+        el('downloadBtn').style.display = 'block';
+        showToast("status_done");
+    }
+
+    function downloadPng(){ const a=document.createElement('a'); a.download=`vector_${Date.now()}.png`; a.href=canvas.toDataURL(); a.click(); }
+    el('xmlInput').onblur = () => { if(el('xmlInput').value) { analyzeColors(el('xmlInput').value); processRender(); } };
+    
+    window.onload = () => {
+        el('outW').value = localStorage.getItem('v_w') || 2048;
+        el('outH').value = localStorage.getItem('v_h') || 2048;
+        el('outW').oninput = (e) => { localStorage.setItem('v_w', e.target.value); };
+        el('outH').oninput = (e) => { localStorage.setItem('v_h', e.target.value); };
+        initI18n();
+    };
+</script>
+</body>
+</html>
