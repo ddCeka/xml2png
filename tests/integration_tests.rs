@@ -422,3 +422,106 @@ fn test_recursive_batch_directory_conversion() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_conflicting_flag_and_positional_args_rejected() {
+    let bin = env!("CARGO_BIN_EXE_xml2png");
+    let output = Command::new(bin)
+        .args(["--input", "a.xml", "b.xml"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+
+    let extra_positional = Command::new(bin)
+        .args(["a.xml", "b.png", "c.png"])
+        .output()
+        .unwrap();
+    assert!(!extra_positional.status.success());
+}
+
+#[test]
+fn test_compact_arc_flags_trim_path_rendering() {
+    let bin = env!("CARGO_BIN_EXE_xml2png");
+    let dir = temp_test_dir("compact_arc");
+    let xml_path = dir.join("arc.xml");
+    let png_path = dir.join("arc.png");
+
+    let xml = r##"<vector xmlns:android="http://schemas.android.com/apk/res/android"
+        android:viewportWidth="24"
+        android:viewportHeight="24">
+        <path
+            android:strokeColor="#FF0000FF"
+            android:strokeWidth="2"
+            android:trimPathEnd="0.5"
+            android:pathData="M6,12a6,6 0 1012,0"/>
+    </vector>"##;
+
+    fs::write(&xml_path, xml).unwrap();
+
+    let output = Command::new(bin)
+        .args([
+            xml_path.to_str().unwrap(),
+            png_path.to_str().unwrap(),
+            "--size",
+            "24",
+        ])
+        .output()
+        .unwrap();
+
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let pixmap = Pixmap::load_png(&png_path).unwrap();
+    // Counter-clockwise semicircle from (6, 12) to (18, 12) curves downward through (12, 18).
+    // First half [0.0, 0.5] spans from (6, 12) down to (12, 18); second half [0.5, 1.0] is trimmed.
+    let first_half = pixmap.pixel(7, 15).unwrap();
+    assert!(first_half.alpha() > 0 && first_half.blue() > 0);
+
+    let second_half = pixmap.pixel(17, 15).unwrap();
+    assert_eq!(second_half.alpha(), 0);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_unresolved_fill_color_falls_back_gracefully() {
+    let bin = env!("CARGO_BIN_EXE_xml2png");
+    let dir = temp_test_dir("unresolved_fill");
+    let xml_path = dir.join("attr_fill.xml");
+    let png_path = dir.join("attr_fill.png");
+
+    let xml = r##"<vector xmlns:android="http://schemas.android.com/apk/res/android"
+        android:viewportWidth="4"
+        android:viewportHeight="4">
+        <path
+            android:fillColor="?attr/colorControlNormal"
+            android:pathData="M0,0h4v4h-4z"/>
+    </vector>"##;
+
+    fs::write(&xml_path, xml).unwrap();
+
+    let output = Command::new(bin)
+        .args([
+            xml_path.to_str().unwrap(),
+            png_path.to_str().unwrap(),
+            "--size",
+            "4",
+        ])
+        .output()
+        .unwrap();
+
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let pixmap = Pixmap::load_png(&png_path).unwrap();
+    let px = pixmap.pixel(2, 2).unwrap();
+    assert_eq!(px.alpha(), 0);
+
+    let _ = fs::remove_dir_all(&dir);
+}
