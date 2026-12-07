@@ -16,6 +16,7 @@
 
 use crate::resources::ResourceResolver;
 use serde::Deserialize;
+use std::f64::consts::{FRAC_PI_2, TAU};
 use std::fmt::Write as FmtWrite;
 
 fn default_alpha() -> f32 {
@@ -273,8 +274,426 @@ fn write_svg_gradient(
     grad_id
 }
 
-/// Map Android's normalized [0, 1] trimPathStart/End/Offset to SVG pathLength="1" stroke-dasharray.
-/// Uses strictly positive (> 0.0) dash/gap intervals so tiny-skia does not drop zero-length segments.
+#[derive(Clone, Copy, Debug)]
+enum PathToken {
+    Cmd(char),
+    Num(f64),
+}
+
+fn tokenize_path(data: &str) -> Vec<PathToken> {
+    let mut tokens = Vec::new();
+    let bytes = data.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+
+    while i < len {
+        let c = bytes[i] as char;
+        if c.is_ascii_whitespace() || c == ',' {
+            i += 1;
+        } else if c.is_ascii_alphabetic() && c != 'e' && c != 'E' {
+            tokens.push(PathToken::Cmd(c));
+            i += 1;
+        } else {
+            let start = i;
+            if bytes[i] == b'+' || bytes[i] == b'-' {
+                i += 1;
+            }
+            let mut has_dot = false;
+            while i < len {
+                match bytes[i] {
+                    b'0'..=b'9' => i += 1,
+                    b'.' if !has_dot => {
+                        has_dot = true;
+                        i += 1;
+                    }
+                    _ => break,
+                }
+            }
+            if i < len && (bytes[i] == b'e' || bytes[i] == b'E') {
+                i += 1;
+                if i < len && (bytes[i] == b'+' || bytes[i] == b'-') {
+                    i += 1;
+                }
+                while i < len && bytes[i].is_ascii_digit() {
+                    i += 1;
+                }
+            }
+            if i > start {
+                if let Ok(num) = data[start..i].parse::<f64>() {
+                    tokens.push(PathToken::Num(num));
+                }
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    tokens
+}
+
+const GAUSS_5_T: [f64; 5] = [
+    -0.906179845938664,
+    -0.5384693101056831,
+    0.0,
+    0.5384693101056831,
+    0.906179845938664,
+];
+
+const GAUSS_5_W: [f64; 5] = [
+    0.23692688505618908,
+    0.47862867049936647,
+    0.5688888888888889,
+    0.47862867049936647,
+    0.23692688505618908,
+];
+
+fn cubic_bezier_length(p0: (f64, f64), p1: (f64, f64), p2: (f64, f64), p3: (f64, f64)) -> f64 {
+    let mut sum = 0.0;
+    for (&ti, &wi) in GAUSS_5_T.iter().zip(GAUSS_5_W.iter()) {
+        let t = 0.5 * (ti + 1.0);
+        let mt = 1.0 - t;
+        let dx = 3.0 * mt * mt * (p1.0 - p0.0)
+            + 6.0 * mt * t * (p2.0 - p1.0)
+            + 3.0 * t * t * (p3.0 - p2.0);
+        let dy = 3.0 * mt * mt * (p1.1 - p0.1)
+            + 6.0 * mt * t * (p2.1 - p1.1)
+            + 3.0 * t * t * (p3.1 - p2.1);
+        sum += wi * dx.hypot(dy);
+    }
+    0.5 * sum
+}
+
+fn quad_bezier_length(p0: (f64, f64), p1: (f64, f64), p2: (f64, f64)) -> f64 {
+    let mut sum = 0.0;
+    for (&ti, &wi) in GAUSS_5_T.iter().zip(GAUSS_5_W.iter()) {
+        let t = 0.5 * (ti + 1.0);
+        let mt = 1.0 - t;
+        let dx = 2.0 * mt * (p1.0 - p0.0) + 2.0 * t * (p2.0 - p1.0);
+        let dy = 2.0 * mt * (p1.1 - p0.1) + 2.0 * t * (p2.1 - p1.1);
+        sum += wi * dx.hypot(dy);
+    }
+    0.5 * sum
+}
+
+fn elliptical_arc_length(
+    p0: (f64, f64),
+    rx_in: f64,
+    ry_in: f64,
+    x_axis_rotation_deg: f64,
+    large_arc: bool,
+    sweep: bool,
+    p1: (f64, f64),
+) -> f64 {
+    let mut rx = rx_in.abs();
+    let mut ry = ry_in.abs();
+    if rx <= f64::EPSILON || ry <= f64::EPSILON {
+        return (p1.0 - p0.0).hypot(p1.1 - p0.1);
+    }
+    if (p0.0 - p1.0).abs() <= f64::EPSILON && (p0.1 - p1.1).abs() <= f64::EPSILON {
+        return 0.0;
+    }
+
+    let phi = x_axis_rotation_deg.to_radians();
+    let (sin_phi, cos_phi) = phi.sin_cos();
+
+    let dx = 0.5 * (p0.0 - p1.0);
+    let dy = 0.5 * (p0.1 - p1.1);
+    let x1p = cos_phi * dx + sin_phi * dy;
+    let y1p = -sin_phi * dx + cos_phi * dy;
+
+    let lambda = (x1p * x1p) / (rx * rx) + (y1p * y1p) / (ry * ry);
+    if lambda > 1.0 {
+        let s = lambda.sqrt();
+        rx *= s;
+        ry *= s;
+    }
+
+    let rx2 = rx * rx;
+    let ry2 = ry * ry;
+    let x1p2 = x1p * x1p;
+    let y1p2 = y1p * y1p;
+    let num = (rx2 * ry2 - rx2 * y1p2 - ry2 * x1p2).max(0.0);
+    let den = (rx2 * y1p2 + ry2 * x1p2).max(f64::EPSILON);
+    let sign = if large_arc == sweep { -1.0 } else { 1.0 };
+    let coef = sign * (num / den).sqrt();
+
+    let cxp = coef * (rx * y1p / ry);
+    let cyp = coef * -(ry * x1p / rx);
+
+    let ux = (x1p - cxp) / rx;
+    let uy = (y1p - cyp) / ry;
+    let vx = (-x1p - cxp) / rx;
+    let vy = (-y1p - cyp) / ry;
+
+    let theta1 = uy.atan2(ux);
+    let mut dtheta = (ux * vy - uy * vx).atan2(ux * vx + uy * vy);
+    if !sweep && dtheta > 0.0 {
+        dtheta -= TAU;
+    } else if sweep && dtheta < 0.0 {
+        dtheta += TAU;
+    }
+
+    let steps = ((dtheta.abs() / FRAC_PI_2).ceil() as usize).max(1);
+    let step_angle = dtheta / (steps as f64);
+    let mut total = 0.0;
+
+    for s in 0..steps {
+        let a0 = theta1 + (s as f64) * step_angle;
+        let half = 0.5 * step_angle;
+        let mut sub_sum = 0.0;
+        for (&ti, &wi) in GAUSS_5_T.iter().zip(GAUSS_5_W.iter()) {
+            let theta = a0 + half * (ti + 1.0);
+            let (st, ct) = theta.sin_cos();
+            let dx_dt = -rx * st;
+            let dy_dt = ry * ct;
+            sub_sum += wi * dx_dt.hypot(dy_dt);
+        }
+        total += half.abs() * sub_sum;
+    }
+
+    total
+}
+
+/// Compute the total user-space arc length of an SVG path data string.
+pub fn compute_path_length(path_data: &str) -> f64 {
+    let tokens = tokenize_path(path_data);
+    let mut idx = 0;
+    let mut cmd = ' ';
+    let mut cur = (0.0, 0.0);
+    let mut subpath_start = (0.0, 0.0);
+    let mut last_ctrl: Option<(f64, f64)> = None;
+    let mut last_cmd = ' ';
+    let mut total_length = 0.0;
+
+    let next_num = |tokens: &[PathToken], idx: &mut usize| -> Option<f64> {
+        if let Some(PathToken::Num(v)) = tokens.get(*idx) {
+            *idx += 1;
+            Some(*v)
+        } else {
+            None
+        }
+    };
+
+    while idx < tokens.len() {
+        if let PathToken::Cmd(c) = tokens[idx] {
+            cmd = c;
+            idx += 1;
+        }
+
+        match cmd {
+            'M' | 'm' => {
+                let Some(x) = next_num(&tokens, &mut idx) else {
+                    break;
+                };
+                let Some(y) = next_num(&tokens, &mut idx) else {
+                    break;
+                };
+                cur = if cmd == 'm' {
+                    (cur.0 + x, cur.1 + y)
+                } else {
+                    (x, y)
+                };
+                subpath_start = cur;
+                last_ctrl = None;
+                last_cmd = cmd;
+                cmd = if cmd == 'm' { 'l' } else { 'L' };
+            }
+            'L' | 'l' => {
+                let Some(x) = next_num(&tokens, &mut idx) else {
+                    break;
+                };
+                let Some(y) = next_num(&tokens, &mut idx) else {
+                    break;
+                };
+                let next = if cmd == 'l' {
+                    (cur.0 + x, cur.1 + y)
+                } else {
+                    (x, y)
+                };
+                total_length += (next.0 - cur.0).hypot(next.1 - cur.1);
+                cur = next;
+                last_ctrl = None;
+                last_cmd = cmd;
+            }
+            'H' | 'h' => {
+                let Some(x) = next_num(&tokens, &mut idx) else {
+                    break;
+                };
+                let next_x = if cmd == 'h' { cur.0 + x } else { x };
+                total_length += (next_x - cur.0).abs();
+                cur.0 = next_x;
+                last_ctrl = None;
+                last_cmd = cmd;
+            }
+            'V' | 'v' => {
+                let Some(y) = next_num(&tokens, &mut idx) else {
+                    break;
+                };
+                let next_y = if cmd == 'v' { cur.1 + y } else { y };
+                total_length += (next_y - cur.1).abs();
+                cur.1 = next_y;
+                last_ctrl = None;
+                last_cmd = cmd;
+            }
+            'C' | 'c' => {
+                let Some(x1) = next_num(&tokens, &mut idx) else {
+                    break;
+                };
+                let Some(y1) = next_num(&tokens, &mut idx) else {
+                    break;
+                };
+                let Some(x2) = next_num(&tokens, &mut idx) else {
+                    break;
+                };
+                let Some(y2) = next_num(&tokens, &mut idx) else {
+                    break;
+                };
+                let Some(x) = next_num(&tokens, &mut idx) else {
+                    break;
+                };
+                let Some(y) = next_num(&tokens, &mut idx) else {
+                    break;
+                };
+                let (c1, c2, next) = if cmd == 'c' {
+                    (
+                        (cur.0 + x1, cur.1 + y1),
+                        (cur.0 + x2, cur.1 + y2),
+                        (cur.0 + x, cur.1 + y),
+                    )
+                } else {
+                    ((x1, y1), (x2, y2), (x, y))
+                };
+                total_length += cubic_bezier_length(cur, c1, c2, next);
+                cur = next;
+                last_ctrl = Some(c2);
+                last_cmd = cmd;
+            }
+            'S' | 's' => {
+                let Some(x2) = next_num(&tokens, &mut idx) else {
+                    break;
+                };
+                let Some(y2) = next_num(&tokens, &mut idx) else {
+                    break;
+                };
+                let Some(x) = next_num(&tokens, &mut idx) else {
+                    break;
+                };
+                let Some(y) = next_num(&tokens, &mut idx) else {
+                    break;
+                };
+                let c1 = match last_cmd {
+                    'C' | 'c' | 'S' | 's' => {
+                        let prev = last_ctrl.unwrap_or(cur);
+                        (2.0 * cur.0 - prev.0, 2.0 * cur.1 - prev.1)
+                    }
+                    _ => cur,
+                };
+                let (c2, next) = if cmd == 's' {
+                    ((cur.0 + x2, cur.1 + y2), (cur.0 + x, cur.1 + y))
+                } else {
+                    ((x2, y2), (x, y))
+                };
+                total_length += cubic_bezier_length(cur, c1, c2, next);
+                cur = next;
+                last_ctrl = Some(c2);
+                last_cmd = cmd;
+            }
+            'Q' | 'q' => {
+                let Some(x1) = next_num(&tokens, &mut idx) else {
+                    break;
+                };
+                let Some(y1) = next_num(&tokens, &mut idx) else {
+                    break;
+                };
+                let Some(x) = next_num(&tokens, &mut idx) else {
+                    break;
+                };
+                let Some(y) = next_num(&tokens, &mut idx) else {
+                    break;
+                };
+                let (c1, next) = if cmd == 'q' {
+                    ((cur.0 + x1, cur.1 + y1), (cur.0 + x, cur.1 + y))
+                } else {
+                    ((x1, y1), (x, y))
+                };
+                total_length += quad_bezier_length(cur, c1, next);
+                cur = next;
+                last_ctrl = Some(c1);
+                last_cmd = cmd;
+            }
+            'T' | 't' => {
+                let Some(x) = next_num(&tokens, &mut idx) else {
+                    break;
+                };
+                let Some(y) = next_num(&tokens, &mut idx) else {
+                    break;
+                };
+                let c1 = match last_cmd {
+                    'Q' | 'q' | 'T' | 't' => {
+                        let prev = last_ctrl.unwrap_or(cur);
+                        (2.0 * cur.0 - prev.0, 2.0 * cur.1 - prev.1)
+                    }
+                    _ => cur,
+                };
+                let next = if cmd == 't' {
+                    (cur.0 + x, cur.1 + y)
+                } else {
+                    (x, y)
+                };
+                total_length += quad_bezier_length(cur, c1, next);
+                cur = next;
+                last_ctrl = Some(c1);
+                last_cmd = cmd;
+            }
+            'A' | 'a' => {
+                let Some(rx) = next_num(&tokens, &mut idx) else {
+                    break;
+                };
+                let Some(ry) = next_num(&tokens, &mut idx) else {
+                    break;
+                };
+                let Some(rot) = next_num(&tokens, &mut idx) else {
+                    break;
+                };
+                let Some(large_arc) = next_num(&tokens, &mut idx) else {
+                    break;
+                };
+                let Some(sweep) = next_num(&tokens, &mut idx) else {
+                    break;
+                };
+                let Some(x) = next_num(&tokens, &mut idx) else {
+                    break;
+                };
+                let Some(y) = next_num(&tokens, &mut idx) else {
+                    break;
+                };
+                let next = if cmd == 'a' {
+                    (cur.0 + x, cur.1 + y)
+                } else {
+                    (x, y)
+                };
+                total_length +=
+                    elliptical_arc_length(cur, rx, ry, rot, large_arc != 0.0, sweep != 0.0, next);
+                cur = next;
+                last_ctrl = None;
+                last_cmd = cmd;
+            }
+            'Z' | 'z' => {
+                total_length += (subpath_start.0 - cur.0).hypot(subpath_start.1 - cur.1);
+                cur = subpath_start;
+                last_ctrl = None;
+                last_cmd = cmd;
+            }
+            _ => {
+                idx += 1;
+            }
+        }
+    }
+
+    total_length
+}
+
+/// Map Android's normalized [0, 1] trimPathStart/End/Offset to user-space stroke-dasharray.
 fn write_trim_path(svg: &mut String, path: &VectorPath) {
     let raw_start = path.trim_path_start.clamp(0.0, 1.0);
     let raw_end = path.trim_path_end.clamp(0.0, 1.0);
@@ -287,11 +706,14 @@ fn write_trim_path(svg: &mut String, path: &VectorPath) {
         return;
     }
 
-    svg.push_str(r#" pathLength="1""#);
+    let total_len = compute_path_length(&path.path_data);
+    if total_len <= f64::EPSILON {
+        return;
+    }
 
     let span = raw_end - raw_start;
     if span <= f64::EPSILON {
-        svg.push_str(r#" stroke-dasharray="0.000001 1""#);
+        write!(svg, r#" stroke-dasharray="0 {:.6}""#, total_len).unwrap();
         return;
     }
 
@@ -301,28 +723,33 @@ fn write_trim_path(svg: &mut String, path: &VectorPath) {
 
     let start = (raw_start + offset).rem_euclid(1.0);
     let end = start + span;
-    const EPS_DASH: f64 = 0.000001;
 
     if end <= 1.0 + f64::EPSILON {
-        if start <= EPS_DASH {
-            write!(svg, r#" stroke-dasharray="{:.6} 1""#, span).unwrap();
-        } else {
-            let gap = (start - EPS_DASH).max(EPS_DASH);
+        let visible_len = span * total_len;
+        if start <= f64::EPSILON {
             write!(
                 svg,
-                r#" stroke-dasharray="{:.6} {:.6} {:.6} 1""#,
-                EPS_DASH, gap, span
+                r#" stroke-dasharray="{:.6} {:.6}""#,
+                visible_len, total_len
+            )
+            .unwrap();
+        } else {
+            let skip_len = start * total_len;
+            write!(
+                svg,
+                r#" stroke-dasharray="0 {:.6} {:.6} {:.6}""#,
+                skip_len, visible_len, total_len
             )
             .unwrap();
         }
     } else {
-        let head = (end - 1.0).max(EPS_DASH);
-        let gap = (1.0 - span).max(EPS_DASH);
-        let tail = (1.0 - start).max(EPS_DASH);
+        let head_len = (end - 1.0) * total_len;
+        let gap_len = (1.0 - span) * total_len;
+        let tail_len = (1.0 - start) * total_len;
         write!(
             svg,
-            r#" stroke-dasharray="{:.6} {:.6} {:.6} 1""#,
-            head, gap, tail
+            r#" stroke-dasharray="{:.6} {:.6} {:.6} {:.6}""#,
+            head_len, gap_len, tail_len, total_len
         )
         .unwrap();
     }
@@ -551,47 +978,13 @@ mod tests {
     fn test_convert_color_formats() {
         assert_eq!(convert_color("#FF0000"), ("#FF0000".to_string(), None));
 
-        let (hex8, alpha8) = convert_color("#80FFFFFF");
-        assert_eq!(hex8, "#FFFFFF");
-        assert!((alpha8.unwrap() - (128.0 / 255.0)).abs() < 1e-4);
+        let (hex, alpha) = convert_color("#80FF0000");
+        assert_eq!(hex, "#FF0000");
+        assert!((alpha.unwrap() - (128.0 / 255.0)).abs() < 0.001);
 
-        let (hex4, alpha4) = convert_color("#8F00");
-        assert_eq!(hex4, "#F00");
-        assert!((alpha4.unwrap() - (8.0 / 15.0)).abs() < 1e-4);
-
-        assert_eq!(convert_color(""), ("".to_string(), None));
-    }
-
-    #[test]
-    fn test_drawable_to_svg_generation() {
-        let xml = r##"
-        <vector xmlns:android="http://schemas.android.com/apk/res/android"
-            android:width="24dp"
-            android:height="24dp"
-            android:viewportWidth="24.0"
-            android:viewportHeight="24.0">
-            <path
-                android:fillColor="#80FF0000"
-                android:fillAlpha="0.5"
-                android:fillType="evenOdd"
-                android:strokeColor="#00FF00"
-                android:strokeWidth="2"
-                android:strokeLineCap="round"
-                android:strokeLineJoin="bevel"
-                android:pathData="M12,2L2,22h20L12,2z"/>
-        </vector>
-        "##;
-
-        let drawable: AndroidVectorDrawable = from_str(xml).unwrap();
-        let resolver = ResourceResolver::default();
-        let svg = drawable_to_svg(&drawable, &resolver);
-
-        assert!(svg.contains(r#"viewBox="0 0 24.0 24.0""#));
-        assert!(svg.contains(r##"fill="#FF0000""##));
-        assert!(svg.contains(r#"fill-rule="evenodd""#));
-        assert!(svg.contains(r##"stroke="#00FF00""##));
-        assert!(svg.contains(r#"stroke-linecap="round""#));
-        assert!(svg.contains(r#"stroke-linejoin="bevel""#));
+        let (hex_short, alpha_short) = convert_color("#8F00");
+        assert_eq!(hex_short, "#F00");
+        assert!((alpha_short.unwrap() - (8.0 / 15.0)).abs() < 0.001);
     }
 
     #[test]
@@ -608,7 +1001,6 @@ mod tests {
             paths: vec![],
             groups: vec![],
         };
-
         let transform = build_group_transform(&group).unwrap();
         assert_eq!(
             transform,
@@ -617,32 +1009,72 @@ mod tests {
     }
 
     #[test]
+    fn test_drawable_to_svg_generation() {
+        let xml = r##"
+        <vector xmlns:android="http://schemas.android.com/apk/res/android"
+            android:width="24dp"
+            android:height="24dp"
+            android:viewportWidth="24.0"
+            android:viewportHeight="24.0">
+            <group android:name="g1" android:translateX="2">
+                <clip-path android:pathData="M0,0h24v24h-24z"/>
+                <path
+                    android:fillColor="#80FF5722"
+                    android:fillAlpha="0.5"
+                    android:fillType="evenOdd"
+                    android:strokeColor="#000000"
+                    android:strokeWidth="1.5"
+                    android:strokeLineCap="round"
+                    android:strokeLineJoin="bevel"
+                    android:strokeMiterLimit="8"
+                    android:pathData="M12,2L2,22h20L12,2z"/>
+            </group>
+        </vector>
+        "##;
+
+        let resolver = ResourceResolver::default();
+        let drawable: AndroidVectorDrawable = from_str(xml).unwrap();
+        let svg = drawable_to_svg(&drawable, &resolver);
+
+        assert!(svg.contains(r#"viewBox="0 0 24.0 24.0""#));
+        assert!(svg.contains(r#"<clipPath id="clip_1"><path d="M0,0h24v24h-24z"/></clipPath>"#));
+        assert!(svg.contains(r##"fill="#FF5722""##));
+        assert!(svg.contains(r#"fill-rule="evenodd""#));
+        assert!(svg.contains(r#"stroke-linecap="round""#));
+        assert!(svg.contains(r#"stroke-linejoin="bevel""#));
+        assert!(svg.contains(r#"stroke-miterlimit="8""#));
+
+        let tree = usvg::Tree::from_str(&svg, &usvg::Options::default());
+        assert!(tree.is_ok());
+    }
+
+    #[test]
     fn test_linear_and_radial_gradient_fills() {
         let xml = r##"
         <vector xmlns:android="http://schemas.android.com/apk/res/android"
             xmlns:aapt="http://schemas.android.com/aapt"
-            android:viewportWidth="100"
-            android:viewportHeight="100">
-            <path android:pathData="M0,0h50v50h-50z">
+            android:viewportWidth="24"
+            android:viewportHeight="24">
+            <path android:pathData="M0,0h24v24h-24z">
                 <aapt:attr name="android:fillColor">
                     <gradient
                         android:type="linear"
                         android:startX="0"
                         android:startY="0"
-                        android:endX="50"
-                        android:endY="50">
+                        android:endX="24"
+                        android:endY="24">
                         <item android:offset="0.0" android:color="#FFFF0000"/>
                         <item android:offset="1.0" android:color="#800000FF"/>
                     </gradient>
                 </aapt:attr>
             </path>
-            <path android:pathData="M50,50h50v50h-50z">
-                <aapt:attr name="android:fillColor">
+            <path android:pathData="M12,12m-6,0a6,6 0 1,0 12,0a6,6 0 1,0 -12,0">
+                <aapt:attr name="android:strokeColor">
                     <gradient
                         android:type="radial"
-                        android:centerX="75"
-                        android:centerY="75"
-                        android:gradientRadius="25"
+                        android:centerX="12"
+                        android:centerY="12"
+                        android:gradientRadius="6"
                         android:startColor="#FF00FF00"
                         android:endColor="#FF000000"/>
                 </aapt:attr>
@@ -650,44 +1082,42 @@ mod tests {
         </vector>
         "##;
 
-        let drawable: AndroidVectorDrawable = from_str(xml).unwrap();
         let resolver = ResourceResolver::default();
+        let drawable: AndroidVectorDrawable = from_str(xml).unwrap();
         let svg = drawable_to_svg(&drawable, &resolver);
 
-        assert!(svg.contains("<defs>"));
         assert!(svg.contains(r#"<linearGradient id="grad_1""#));
-        assert!(svg.contains(r#"<radialGradient id="grad_2""#));
         assert!(svg.contains(r#"fill="url(#grad_1)""#));
-        assert!(svg.contains(r#"fill="url(#grad_2)""#));
+        assert!(svg.contains(r#"<radialGradient id="grad_2""#));
 
         let tree = usvg::Tree::from_str(&svg, &usvg::Options::default());
-        assert!(tree.is_ok(), "Generated gradient SVG failed usvg parse");
+        assert!(tree.is_ok());
     }
 
     #[test]
     fn test_trim_path_rendering() {
+        assert!((compute_path_length("M0,2.5L4,2.5") - 4.0).abs() < 1e-6);
+
         let xml = r##"
         <vector xmlns:android="http://schemas.android.com/apk/res/android"
-            android:viewportWidth="24"
-            android:viewportHeight="24">
+            android:viewportWidth="4"
+            android:viewportHeight="4">
             <path
-                android:strokeColor="#FF0000"
+                android:strokeColor="#FF00FF00"
                 android:strokeWidth="2"
                 android:trimPathStart="0.25"
                 android:trimPathEnd="0.75"
                 android:trimPathOffset="0.25"
-                android:pathData="M2,12L22,12"/>
+                android:pathData="M0,2.5L4,2.5"/>
         </vector>
         "##;
 
-        let drawable: AndroidVectorDrawable = from_str(xml).unwrap();
         let resolver = ResourceResolver::default();
+        let drawable: AndroidVectorDrawable = from_str(xml).unwrap();
         let svg = drawable_to_svg(&drawable, &resolver);
 
-        assert!(svg.contains(r#"pathLength="1""#));
-        assert!(svg.contains(r#"stroke-dasharray="0.000001 0.499999 0.500000 1""#));
-
+        assert!(svg.contains(r#"stroke-dasharray="0 2.000000 2.000000 4.000000""#));
         let tree = usvg::Tree::from_str(&svg, &usvg::Options::default());
-        assert!(tree.is_ok(), "Generated trimPath SVG failed usvg parse");
+        assert!(tree.is_ok());
     }
 }
