@@ -161,6 +161,56 @@ fn test_single_file_conversion_with_custom_size() {
 }
 
 #[test]
+fn test_non_square_aspect_ratio_centered_padding() {
+    let bin = env!("CARGO_BIN_EXE_xml2png");
+    let dir = temp_test_dir("aspect_ratio");
+    let xml_path = dir.join("wide.xml");
+    let png_path = dir.join("wide.png");
+
+    let xml = r##"<vector xmlns:android="http://schemas.android.com/apk/res/android"
+        android:viewportWidth="48"
+        android:viewportHeight="24">
+        <path
+            android:fillColor="#FFFF0000"
+            android:pathData="M0,0h48v24h-48z"/>
+    </vector>"##;
+
+    fs::write(&xml_path, xml).unwrap();
+
+    let output = Command::new(bin)
+        .args([
+            xml_path.to_str().unwrap(),
+            png_path.to_str().unwrap(),
+            "--size",
+            "48",
+        ])
+        .output()
+        .unwrap();
+
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let pixmap = Pixmap::load_png(&png_path).unwrap();
+    assert_eq!((pixmap.width(), pixmap.height()), (48, 48));
+
+    // Top and bottom 12px margins should remain transparent
+    assert_eq!(pixmap.pixel(24, 5).unwrap().alpha(), 0);
+    assert_eq!(pixmap.pixel(24, 42).unwrap().alpha(), 0);
+
+    // Centered 48x24 band (y = 12..36) should render opaque red
+    let center = pixmap.pixel(24, 24).unwrap();
+    assert_eq!(
+        (center.red(), center.green(), center.blue(), center.alpha()),
+        (255, 0, 0, 255)
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn test_multiply_tint_preserves_transparent_background() {
     let bin = env!("CARGO_BIN_EXE_xml2png");
     let dir = temp_test_dir("multiply_tint");
