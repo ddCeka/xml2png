@@ -163,7 +163,6 @@ pub struct AndroidVectorDrawable {
     pub groups: Vec<Group>,
 }
 
-/// Convert Android color format (#AARRGGBB or #ARGB) to SVG (hex_color, optional_opacity).
 pub fn convert_color(android_color: &str) -> Option<(String, Option<f32>)> {
     let (r, g, b, a) = parse_hex_rgba(android_color)?;
     let rgb = format!("#{:02X}{:02X}{:02X}", r, g, b);
@@ -257,61 +256,95 @@ fn write_svg_gradient(
     grad_id
 }
 
-#[derive(Clone, Copy, Debug)]
-enum PathToken {
-    Cmd(char),
-    Num(f64),
+struct PathScanner<'a> {
+    data: &'a str,
+    bytes: &'a [u8],
+    pos: usize,
 }
 
-fn tokenize_path(data: &str) -> Vec<PathToken> {
-    let mut tokens = Vec::new();
-    let bytes = data.as_bytes();
-    let len = bytes.len();
-    let mut i = 0;
-
-    while i < len {
-        let c = bytes[i] as char;
-        if c.is_ascii_whitespace() || c == ',' {
-            i += 1;
-        } else if c.is_ascii_alphabetic() && c != 'e' && c != 'E' {
-            tokens.push(PathToken::Cmd(c));
-            i += 1;
-        } else {
-            let start = i;
-            if bytes[i] == b'+' || bytes[i] == b'-' {
-                i += 1;
-            }
-            let mut has_dot = false;
-            while i < len {
-                match bytes[i] {
-                    b'0'..=b'9' => i += 1,
-                    b'.' if !has_dot => {
-                        has_dot = true;
-                        i += 1;
-                    }
-                    _ => break,
-                }
-            }
-            if i < len && (bytes[i] == b'e' || bytes[i] == b'E') {
-                i += 1;
-                if i < len && (bytes[i] == b'+' || bytes[i] == b'-') {
-                    i += 1;
-                }
-                while i < len && bytes[i].is_ascii_digit() {
-                    i += 1;
-                }
-            }
-            if i > start {
-                if let Ok(num) = data[start..i].parse::<f64>() {
-                    tokens.push(PathToken::Num(num));
-                }
-            } else {
-                i += 1;
-            }
+impl<'a> PathScanner<'a> {
+    fn new(data: &'a str) -> Self {
+        Self {
+            data,
+            bytes: data.as_bytes(),
+            pos: 0,
         }
     }
 
-    tokens
+    fn skip_sep(&mut self) {
+        while self.pos < self.bytes.len()
+            && (self.bytes[self.pos].is_ascii_whitespace() || self.bytes[self.pos] == b',')
+        {
+            self.pos += 1;
+        }
+    }
+
+    fn next_cmd(&mut self) -> Option<char> {
+        self.skip_sep();
+        let &b = self.bytes.get(self.pos)?;
+        if b.is_ascii_alphabetic() && b != b'e' && b != b'E' {
+            self.pos += 1;
+            Some(b as char)
+        } else {
+            None
+        }
+    }
+
+    fn next_flag(&mut self) -> Option<bool> {
+        self.skip_sep();
+        match self.bytes.get(self.pos) {
+            Some(b'0') => {
+                self.pos += 1;
+                Some(false)
+            }
+            Some(b'1') => {
+                self.pos += 1;
+                Some(true)
+            }
+            _ => None,
+        }
+    }
+
+    fn next_num(&mut self) -> Option<f64> {
+        self.skip_sep();
+        let len = self.bytes.len();
+        let start = self.pos;
+        if start >= len {
+            return None;
+        }
+
+        if self.bytes[self.pos] == b'+' || self.bytes[self.pos] == b'-' {
+            self.pos += 1;
+        }
+
+        let mut has_dot = false;
+        while self.pos < len {
+            match self.bytes[self.pos] {
+                b'0'..=b'9' => self.pos += 1,
+                b'.' if !has_dot => {
+                    has_dot = true;
+                    self.pos += 1;
+                }
+                _ => break,
+            }
+        }
+
+        if self.pos < len && (self.bytes[self.pos] == b'e' || self.bytes[self.pos] == b'E') {
+            self.pos += 1;
+            if self.pos < len && (self.bytes[self.pos] == b'+' || self.bytes[self.pos] == b'-') {
+                self.pos += 1;
+            }
+            while self.pos < len && self.bytes[self.pos].is_ascii_digit() {
+                self.pos += 1;
+            }
+        }
+
+        if self.pos > start {
+            self.data[start..self.pos].parse::<f64>().ok()
+        } else {
+            None
+        }
+    }
 }
 
 const GAUSS_5_T: [f64; 5] = [
@@ -437,10 +470,8 @@ fn elliptical_arc_length(
     total
 }
 
-/// Compute the total user-space arc length of an SVG path data string.
 pub fn compute_path_length(path_data: &str) -> f64 {
-    let tokens = tokenize_path(path_data);
-    let mut idx = 0;
+    let mut scanner = PathScanner::new(path_data);
     let mut cmd = ' ';
     let mut cur = (0.0, 0.0);
     let mut subpath_start = (0.0, 0.0);
@@ -448,27 +479,14 @@ pub fn compute_path_length(path_data: &str) -> f64 {
     let mut last_cmd = ' ';
     let mut total_length = 0.0;
 
-    let next_num = |tokens: &[PathToken], idx: &mut usize| -> Option<f64> {
-        if let Some(PathToken::Num(v)) = tokens.get(*idx) {
-            *idx += 1;
-            Some(*v)
-        } else {
-            None
-        }
-    };
-
-    while idx < tokens.len() {
-        if let PathToken::Cmd(c) = tokens[idx] {
+    while scanner.pos < scanner.bytes.len() {
+        if let Some(c) = scanner.next_cmd() {
             cmd = c;
-            idx += 1;
         }
 
         match cmd {
             'M' | 'm' => {
-                let Some(x) = next_num(&tokens, &mut idx) else {
-                    break;
-                };
-                let Some(y) = next_num(&tokens, &mut idx) else {
+                let (Some(x), Some(y)) = (scanner.next_num(), scanner.next_num()) else {
                     break;
                 };
                 cur = if cmd == 'm' {
@@ -482,10 +500,7 @@ pub fn compute_path_length(path_data: &str) -> f64 {
                 cmd = if cmd == 'm' { 'l' } else { 'L' };
             }
             'L' | 'l' => {
-                let Some(x) = next_num(&tokens, &mut idx) else {
-                    break;
-                };
-                let Some(y) = next_num(&tokens, &mut idx) else {
+                let (Some(x), Some(y)) = (scanner.next_num(), scanner.next_num()) else {
                     break;
                 };
                 let next = if cmd == 'l' {
@@ -499,7 +514,7 @@ pub fn compute_path_length(path_data: &str) -> f64 {
                 last_cmd = cmd;
             }
             'H' | 'h' => {
-                let Some(x) = next_num(&tokens, &mut idx) else {
+                let Some(x) = scanner.next_num() else {
                     break;
                 };
                 let next_x = if cmd == 'h' { cur.0 + x } else { x };
@@ -509,7 +524,7 @@ pub fn compute_path_length(path_data: &str) -> f64 {
                 last_cmd = cmd;
             }
             'V' | 'v' => {
-                let Some(y) = next_num(&tokens, &mut idx) else {
+                let Some(y) = scanner.next_num() else {
                     break;
                 };
                 let next_y = if cmd == 'v' { cur.1 + y } else { y };
@@ -519,22 +534,14 @@ pub fn compute_path_length(path_data: &str) -> f64 {
                 last_cmd = cmd;
             }
             'C' | 'c' => {
-                let Some(x1) = next_num(&tokens, &mut idx) else {
-                    break;
-                };
-                let Some(y1) = next_num(&tokens, &mut idx) else {
-                    break;
-                };
-                let Some(x2) = next_num(&tokens, &mut idx) else {
-                    break;
-                };
-                let Some(y2) = next_num(&tokens, &mut idx) else {
-                    break;
-                };
-                let Some(x) = next_num(&tokens, &mut idx) else {
-                    break;
-                };
-                let Some(y) = next_num(&tokens, &mut idx) else {
+                let (Some(x1), Some(y1), Some(x2), Some(y2), Some(x), Some(y)) = (
+                    scanner.next_num(),
+                    scanner.next_num(),
+                    scanner.next_num(),
+                    scanner.next_num(),
+                    scanner.next_num(),
+                    scanner.next_num(),
+                ) else {
                     break;
                 };
                 let (c1, c2, next) = if cmd == 'c' {
@@ -552,16 +559,12 @@ pub fn compute_path_length(path_data: &str) -> f64 {
                 last_cmd = cmd;
             }
             'S' | 's' => {
-                let Some(x2) = next_num(&tokens, &mut idx) else {
-                    break;
-                };
-                let Some(y2) = next_num(&tokens, &mut idx) else {
-                    break;
-                };
-                let Some(x) = next_num(&tokens, &mut idx) else {
-                    break;
-                };
-                let Some(y) = next_num(&tokens, &mut idx) else {
+                let (Some(x2), Some(y2), Some(x), Some(y)) = (
+                    scanner.next_num(),
+                    scanner.next_num(),
+                    scanner.next_num(),
+                    scanner.next_num(),
+                ) else {
                     break;
                 };
                 let c1 = match last_cmd {
@@ -582,16 +585,12 @@ pub fn compute_path_length(path_data: &str) -> f64 {
                 last_cmd = cmd;
             }
             'Q' | 'q' => {
-                let Some(x1) = next_num(&tokens, &mut idx) else {
-                    break;
-                };
-                let Some(y1) = next_num(&tokens, &mut idx) else {
-                    break;
-                };
-                let Some(x) = next_num(&tokens, &mut idx) else {
-                    break;
-                };
-                let Some(y) = next_num(&tokens, &mut idx) else {
+                let (Some(x1), Some(y1), Some(x), Some(y)) = (
+                    scanner.next_num(),
+                    scanner.next_num(),
+                    scanner.next_num(),
+                    scanner.next_num(),
+                ) else {
                     break;
                 };
                 let (c1, next) = if cmd == 'q' {
@@ -605,10 +604,7 @@ pub fn compute_path_length(path_data: &str) -> f64 {
                 last_cmd = cmd;
             }
             'T' | 't' => {
-                let Some(x) = next_num(&tokens, &mut idx) else {
-                    break;
-                };
-                let Some(y) = next_num(&tokens, &mut idx) else {
+                let (Some(x), Some(y)) = (scanner.next_num(), scanner.next_num()) else {
                     break;
                 };
                 let c1 = match last_cmd {
@@ -629,25 +625,15 @@ pub fn compute_path_length(path_data: &str) -> f64 {
                 last_cmd = cmd;
             }
             'A' | 'a' => {
-                let Some(rx) = next_num(&tokens, &mut idx) else {
-                    break;
-                };
-                let Some(ry) = next_num(&tokens, &mut idx) else {
-                    break;
-                };
-                let Some(rot) = next_num(&tokens, &mut idx) else {
-                    break;
-                };
-                let Some(large_arc) = next_num(&tokens, &mut idx) else {
-                    break;
-                };
-                let Some(sweep) = next_num(&tokens, &mut idx) else {
-                    break;
-                };
-                let Some(x) = next_num(&tokens, &mut idx) else {
-                    break;
-                };
-                let Some(y) = next_num(&tokens, &mut idx) else {
+                let (Some(rx), Some(ry), Some(rot), Some(large_arc), Some(sweep), Some(x), Some(y)) = (
+                    scanner.next_num(),
+                    scanner.next_num(),
+                    scanner.next_num(),
+                    scanner.next_flag(),
+                    scanner.next_flag(),
+                    scanner.next_num(),
+                    scanner.next_num(),
+                ) else {
                     break;
                 };
                 let next = if cmd == 'a' {
@@ -655,8 +641,7 @@ pub fn compute_path_length(path_data: &str) -> f64 {
                 } else {
                     (x, y)
                 };
-                total_length +=
-                    elliptical_arc_length(cur, rx, ry, rot, large_arc != 0.0, sweep != 0.0, next);
+                total_length += elliptical_arc_length(cur, rx, ry, rot, large_arc, sweep, next);
                 cur = next;
                 last_ctrl = None;
                 last_cmd = cmd;
@@ -666,9 +651,10 @@ pub fn compute_path_length(path_data: &str) -> f64 {
                 cur = subpath_start;
                 last_ctrl = None;
                 last_cmd = cmd;
+                cmd = ' ';
             }
             _ => {
-                idx += 1;
+                scanner.pos += 1;
             }
         }
     }
@@ -676,7 +662,6 @@ pub fn compute_path_length(path_data: &str) -> f64 {
     total_length
 }
 
-/// Map Android's normalized [0, 1] trimPathStart/End/Offset to user-space stroke-dasharray.
 fn write_trim_path(svg: &mut String, path: &VectorPath) {
     let raw_start = path.trim_path_start.clamp(0.0, 1.0);
     let raw_end = path.trim_path_end.clamp(0.0, 1.0);
@@ -832,7 +817,6 @@ fn write_stroke_style(svg: &mut String, path: &VectorPath) {
     }
 }
 
-/// Build an SVG transform attribute following Android's pivot -> scale -> rotate -> translate order.
 pub fn build_group_transform(group: &Group) -> Option<String> {
     let has_translate = group.translate_x != 0.0 || group.translate_y != 0.0;
     let has_rotation = group.rotation != 0.0;
@@ -1108,5 +1092,13 @@ mod tests {
         assert!(svg.contains(r#"stroke-dasharray="0 2.000000 2.000000 4.000000""#));
         let tree = usvg::Tree::from_str(&svg, &usvg::Options::default());
         assert!(tree.is_ok());
+    }
+
+    #[test]
+    fn test_compact_arc_path_length() {
+        let compact = compute_path_length("M6,12a6,6 0 1012,0");
+        let spaced = compute_path_length("M6,12a6,6 0 1,0 12,0");
+        assert!((compact - 6.0 * std::f64::consts::PI).abs() < 1e-4);
+        assert!((compact - spaced).abs() < 1e-9);
     }
 }
