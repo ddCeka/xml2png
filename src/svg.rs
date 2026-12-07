@@ -15,6 +15,7 @@
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 use crate::resources::ResourceResolver;
+use crate::tint::parse_hex_rgba;
 use serde::Deserialize;
 use std::f64::consts::{FRAC_PI_2, TAU};
 use std::fmt::Write as FmtWrite;
@@ -163,26 +164,11 @@ pub struct AndroidVectorDrawable {
 }
 
 /// Convert Android color format (#AARRGGBB or #ARGB) to SVG (hex_color, optional_opacity).
-pub fn convert_color(android_color: &str) -> (String, Option<f32>) {
-    let trimmed = android_color.trim();
-
-    if trimmed.starts_with('#') {
-        if trimmed.len() == 9 {
-            if let Ok(alpha) = u8::from_str_radix(&trimmed[1..3], 16) {
-                let rgb = format!("#{}", &trimmed[3..]);
-                let opacity = (alpha as f32) / 255.0;
-                return (rgb, Some(opacity));
-            }
-        } else if trimmed.len() == 5 {
-            if let Ok(alpha) = u8::from_str_radix(&trimmed[1..2], 16) {
-                let rgb = format!("#{}", &trimmed[2..]);
-                let opacity = (alpha as f32) / 15.0;
-                return (rgb, Some(opacity));
-            }
-        }
-    }
-
-    (trimmed.to_string(), None)
+pub fn convert_color(android_color: &str) -> Option<(String, Option<f32>)> {
+    let (r, g, b, a) = parse_hex_rgba(android_color)?;
+    let rgb = format!("#{:02X}{:02X}{:02X}", r, g, b);
+    let opacity = (a < 255).then(|| a as f32 / 255.0);
+    Some((rgb, opacity))
 }
 
 fn combine_opacity(hex_alpha: Option<f32>, attr_alpha: f32) -> Option<f32> {
@@ -196,10 +182,9 @@ fn combine_opacity(hex_alpha: Option<f32>, attr_alpha: f32) -> Option<f32> {
 
 fn write_gradient_stop(defs: &mut String, offset: f64, color: &str, resolver: &ResourceResolver) {
     let resolved = resolver.resolve(color);
-    let (stop_color, stop_opacity) = convert_color(resolved);
-    if stop_color.is_empty() {
+    let Some((stop_color, stop_opacity)) = convert_color(resolved) else {
         return;
-    }
+    };
 
     write!(
         defs,
@@ -210,9 +195,7 @@ fn write_gradient_stop(defs: &mut String, offset: f64, color: &str, resolver: &R
     .unwrap();
 
     if let Some(opacity) = stop_opacity {
-        if (opacity - 1.0).abs() > f32::EPSILON {
-            write!(defs, r#" stop-opacity="{:.4}""#, opacity).unwrap();
-        }
+        write!(defs, r#" stop-opacity="{:.4}""#, opacity).unwrap();
     }
 
     defs.push_str("/>");
@@ -785,14 +768,14 @@ fn write_svg_path(
         }
     } else {
         let resolved_fill = resolver.resolve(&path.fill_color);
-        let (fill_color, fill_hex_alpha) = convert_color(resolved_fill);
-        if fill_color.is_empty() {
-            svg.push_str(r#" fill="none""#);
-        } else {
-            write!(svg, r#" fill="{}""#, fill_color).unwrap();
-            if let Some(opacity) = combine_opacity(fill_hex_alpha, path.fill_alpha) {
-                write!(svg, r#" fill-opacity="{:.4}""#, opacity).unwrap();
+        match convert_color(resolved_fill) {
+            Some((fill_color, fill_hex_alpha)) => {
+                write!(svg, r#" fill="{}""#, fill_color).unwrap();
+                if let Some(opacity) = combine_opacity(fill_hex_alpha, path.fill_alpha) {
+                    write!(svg, r#" fill-opacity="{:.4}""#, opacity).unwrap();
+                }
             }
+            None => svg.push_str(r#" fill="none""#),
         }
     }
 
@@ -814,8 +797,7 @@ fn write_svg_path(
             write_trim_path(svg, path);
         } else {
             let resolved_stroke = resolver.resolve(&path.stroke_color);
-            let (stroke_color, stroke_hex_alpha) = convert_color(resolved_stroke);
-            if !stroke_color.is_empty() {
+            if let Some((stroke_color, stroke_hex_alpha)) = convert_color(resolved_stroke) {
                 write!(svg, r#" stroke="{}""#, stroke_color).unwrap();
                 write!(svg, r#" stroke-width="{}""#, path.stroke_width).unwrap();
                 if let Some(opacity) = combine_opacity(stroke_hex_alpha, path.stroke_alpha) {
@@ -976,15 +958,20 @@ mod tests {
 
     #[test]
     fn test_convert_color_formats() {
-        assert_eq!(convert_color("#FF0000"), ("#FF0000".to_string(), None));
+        assert_eq!(
+            convert_color("#FF0000"),
+            Some(("#FF0000".to_string(), None))
+        );
 
-        let (hex, alpha) = convert_color("#80FF0000");
+        let (hex, alpha) = convert_color("#80FF0000").unwrap();
         assert_eq!(hex, "#FF0000");
         assert!((alpha.unwrap() - (128.0 / 255.0)).abs() < 0.001);
 
-        let (hex_short, alpha_short) = convert_color("#8F00");
-        assert_eq!(hex_short, "#F00");
+        let (hex_short, alpha_short) = convert_color("#8F00").unwrap();
+        assert_eq!(hex_short, "#FF0000");
         assert!((alpha_short.unwrap() - (8.0 / 15.0)).abs() < 0.001);
+
+        assert_eq!(convert_color("?attr/colorControlNormal"), None);
     }
 
     #[test]
