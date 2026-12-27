@@ -166,7 +166,7 @@ pub struct AndroidVectorDrawable {
 pub fn convert_color(android_color: &str) -> Option<(String, Option<f32>)> {
     let (r, g, b, a) = parse_hex_rgba(android_color)?;
     let rgb = format!("#{:02X}{:02X}{:02X}", r, g, b);
-    let opacity = (a < 255).then(|| a as f32 / 255.0);
+    let opacity = (a < 255).then_some(a as f32 / 255.0);
     Some((rgb, opacity))
 }
 
